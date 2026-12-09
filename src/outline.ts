@@ -70,6 +70,7 @@ export function mapToMarkdown(map: MindMap, titleOf: TitleOf = () => undefined):
   for (const n of ordered) if (!hasIncoming.has(n.id) && !visited.has(n.id)) visit(n.id, 0);
   for (const n of ordered) if (!visited.has(n.id)) visit(n.id, 0);
 
-  if (map.nodes.length === 0) lines.push("*(This map is empty.)*");
+  if (map.nodes.length === 0 && !map.ink?.length) lines.push("*(This map is empty.)*");
+  if (map.ink?.length) lines.push("", "*(This map also has drawings: export it as PNG or PDF to see them.)*");
   return lines.join("\n") + "\n";
 }

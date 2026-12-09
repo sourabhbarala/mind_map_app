@@ -39,8 +39,9 @@ Windows may ask whether to allow Node.js on private networks: allow it.
 | New connected idea | Drop the blue dot on empty space, or select an idea and press **Tab** (also works while typing, for fast chains) |
 | Label a line | Double-click / double-tap the line (or select it and press **Label**) |
 | Style a line | Tap a line to select it: a bar appears for arrows (none / → / ↔), **⇄** to reverse, solid / dashed / dotted, and colour |
-| Write / draw | Press **✎ Pen** (or **P**). With an Apple Pencil or tablet pen, just write on empty space at any time: fingers keep panning. Strokes written close together become one idea; double-tap it to type text underneath. Eraser: **⌫ Eraser** in the pen bar, or the eraser end of a tablet pen |
-| Connect by drawing | In pen mode, draw a line from one idea to another |
+| Write / draw | Press **✎ Pen** (or **P**). With an Apple Pencil or tablet pen, just write on empty space at any time: fingers keep panning. Writing stays loose ink until you make it an idea. Eraser: **⌫ Eraser** in the pen bar, or the eraser end of a tablet pen |
+| Draw / Idea switch | In the pen bar. **✎ Draw**: everything is just ink (circles and lines included). **◯ Idea**: draw a loop around ink to turn it into one idea (the ink inside lights up before you lift the pen), and draw a line from one idea to another to connect them |
+| Text under handwriting | Double-tap a handwritten idea and type (or use iPad Scribble). The **✎+Aa** button in the toolbar switches between handwriting + text, handwriting only, and text only |
 | Colour, to-do, note, link, image | Select an idea: a bar appears with colours, ☑ checkbox (tap it to tick), 📝 note, 🔗 web link, 🖼 image |
 | Link to another map | Select an idea → **↗**, pick a map (or create one). Tap the ↗ badge to open it |
 | Search | 🔍 or **Ctrl+F** in a map (**Enter** / **Shift+Enter** jump between matches). On the home screen, the search box looks through every map, notes and line labels included |

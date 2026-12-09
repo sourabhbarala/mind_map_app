@@ -106,3 +106,35 @@ test("History undo/redo restores snapshots", () => {
   assert.equal(c.nodes[0].text, "changed");
   assert.equal(h.canRedo, false);
 });
+
+test("a closed loop groups the strokes it goes around, and nothing else", async () => {
+  const { strokesInsideLoop, pointInPolygon } = await import("../app/js/model.js");
+  const circle = (cx, cy, r, gap = 0) => {
+    const p = [];
+    for (let a = 0; a <= Math.PI * 2 - gap; a += 0.2) p.push(cx + r * Math.cos(a), cy + r * Math.sin(a));
+    return p;
+  };
+  const hello = { c: "ink", w: 3, p: [-30, 0, -10, 5, 0, -5] };
+  const world = { c: "ink", w: 3, p: [100, 0, 130, 5] };
+  const half = { c: "ink", w: 3, p: [40, 0, 60, 0, 80, 0, 100, 0] }; // mostly outside
+  assert.ok(pointInPolygon(0, 0, circle(0, 0, 50)));
+  assert.ok(!pointInPolygon(80, 0, circle(0, 0, 50)));
+  assert.deepEqual(strokesInsideLoop(circle(0, 0, 50), [hello, world, half], 40), [0]);
+  // An open arc (a "C") is not a loop.
+  assert.deepEqual(strokesInsideLoop(circle(0, 0, 50, 2.2), [hello], 40), []);
+  // A loop around nothing groups nothing.
+  assert.deepEqual(strokesInsideLoop(circle(500, 500, 50), [hello, world], 40), []);
+  // A slightly open hand-drawn loop still counts.
+  assert.deepEqual(strokesInsideLoop(circle(0, 0, 50, 0.5), [hello], 40), [0]);
+});
+
+test("loose drawings are kept, validated, and not invented", async () => {
+  const { parseMap, createMap } = await import("../app/js/model.js");
+  const m = createMap("x");
+  assert.equal(parseMap(m).ink, undefined);
+  m.ink = [{ c: "red", w: 4, p: [0, 0, 5, 5] }, { c: "bogus", w: 999, p: [1, 2] }, { c: "ink", w: 2, p: [1, 2, 3] }];
+  const parsed = parseMap(JSON.parse(JSON.stringify(m)));
+  assert.equal(parsed.ink.length, 2);
+  assert.equal(parsed.ink[1].c, "ink");
+  assert.equal(parsed.ink[1].w, 30);
+});

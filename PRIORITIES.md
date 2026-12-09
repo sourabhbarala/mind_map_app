@@ -28,6 +28,8 @@ testing each before moving on.
 - [x] Idea colours, to-do checkboxes, longer notes, web links, images
 - [x] Handwriting and sketches (Apple Pencil, drawing tablet, mouse in pen mode), eraser
 - [x] Draw a line by hand between ideas to connect them
+- [x] Draw / Idea pen modes: circle loose ink to make it an idea
+- [x] View toggle: handwriting + text, handwriting only, text only
 - [x] Exports include colours, to-dos, images, handwriting, notes and links
 
 ## Later (each needs a decision first)

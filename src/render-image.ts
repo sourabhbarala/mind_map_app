@@ -130,6 +130,11 @@ export async function renderMapToCanvas(map: MindMap, sizeOf: SizeOf, preferredS
 
   // 3. Bounds of everything, plus room for the title.
   const boxes: Box[] = [...[...nodeLayout.values()].map((l) => l.box), ...edgeLayout.flatMap((e) => (e.label ? [e.label] : []))];
+  const loose = map.ink?.length ? inkBounds(map.ink) : null;
+  if (loose) {
+    const pad = 8;
+    boxes.push({ x: (loose.minX + loose.maxX) / 2, y: (loose.minY + loose.maxY) / 2, w: loose.maxX - loose.minX + pad * 2, h: loose.maxY - loose.minY + pad * 2 });
+  }
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const b of boxes) {
     minX = Math.min(minX, b.x - b.w / 2);
@@ -189,6 +194,14 @@ export async function renderMapToCanvas(map: MindMap, sizeOf: SizeOf, preferredS
   }
 
   for (const l of nodeLayout.values()) drawNode(ctx, l);
+  // Loose drawings sit on top, as on screen.
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const st of map.ink ?? []) {
+    ctx.strokeStyle = INK_COLOR_VALUES[st.c];
+    ctx.lineWidth = st.w;
+    ctx.stroke(new Path2D(strokePath(st.p)));
+  }
   return canvas;
 }
 

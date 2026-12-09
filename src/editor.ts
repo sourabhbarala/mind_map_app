@@ -18,6 +18,7 @@ import {
   INK_COLORS,
   inkBounds,
   strokeHit,
+  strokesInsideLoop,
   strokePath,
   createMap,
   nodeHasContent,
@@ -54,6 +55,27 @@ export interface EditorOptions {
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+
+type PenKind = "draw" | "idea";
+const PEN_KIND_KEY = "mindmap:settings:penkind";
+function loadPenKind(): PenKind {
+  return localStorage.getItem(PEN_KIND_KEY) === "idea" ? "idea" : "draw";
+}
+
+/** How handwritten ideas that also have text are shown. */
+type InkView = "both" | "ink" | "text";
+const INK_VIEWS: InkView[] = ["both", "ink", "text"];
+const INK_VIEW_KEY = "mindmap:settings:inkview";
+const INK_VIEW_LABEL: Record<InkView, string> = { both: "✎+Aa", ink: "✎ only", text: "Aa only" };
+const INK_VIEW_TITLE: Record<InkView, string> = {
+  both: "Showing handwriting and text",
+  ink: "Showing handwriting only",
+  text: "Showing text only (handwriting without text still shows)",
+};
+function loadInkView(): InkView {
+  const v = localStorage.getItem(INK_VIEW_KEY);
+  return v === "ink" || v === "text" ? v : "both";
+}
 /** Screen pixels a pointer must move before a press becomes a drag. */
 const DRAG_THRESHOLD = 5;
 const DOUBLE_TAP_MS = 350;
@@ -134,8 +156,16 @@ export class Editor {
   private inkWidth = 3.5;
   /** Once a real pen is seen, fingers never draw (palm rejection). */
   private penSeen = false;
-  /** The idea most recently written into, for grouping strokes into one idea. */
-  private lastInk: { id: string; time: number } | null = null;
+  /** Draw: pen strokes are plain ink. Idea: loops group ink into ideas, lines connect ideas. */
+  private penKind: PenKind = loadPenKind();
+  private inkView: InkView = loadInkView();
+  private inkViewButton!: HTMLElement;
+  private looseInkGroup!: SVGGElement;
+  /** What the loose ink layer currently shows, so it's only redrawn when it changes. */
+  private looseDrawn: { ref: InkStroke[] | null; len: number } = { ref: null, len: -1 };
+  /** Loose strokes the current loop would group (highlighted while drawing). */
+  private lassoHits: number[] = [];
+  private lassoCheckAt = 0;
   private notePanel!: HTMLElement;
   private noteText!: HTMLTextAreaElement;
   private noteFor: string | null = null;
@@ -189,6 +219,7 @@ export class Editor {
             <button class="tb-btn icon" data-action="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
             <button class="tb-btn icon" data-action="delete" title="Delete selected (Del)" aria-label="Delete">⌫</button>
             <button class="tb-btn icon" data-action="fit" title="Fit map to screen" aria-label="Fit to screen">⤢</button>
+            <button class="tb-btn" data-action="ink-view" hidden></button>
             <button class="tb-btn" data-action="pen" title="Pen: write and draw (P)" aria-pressed="false">✎ Pen</button>
             <button class="tb-btn icon" data-action="search" title="Search this map (Ctrl+F)" aria-label="Search this map">🔍</button>
             <button class="tb-btn" data-action="export-menu" title="Export as image, PDF or outline" aria-haspopup="menu">Export</button>
@@ -209,9 +240,10 @@ export class Editor {
         </div>
         <div class="canvas">
           <div class="world">
-            <svg class="edges" width="1" height="1"><g class="edge-layer"></g><line class="temp-link" visibility="hidden"></line><path class="live-ink"></path></svg>
+            <svg class="edges" width="1" height="1"><g class="edge-layer"></g><line class="temp-link" visibility="hidden"></line></svg>
             <div class="label-layer"></div>
             <div class="node-layer"></div>
+            <svg class="ink-layer" width="1" height="1"><g class="loose-ink"></g><path class="live-ink"></path></svg>
           </div>
           <div class="empty-hint">Double-click or double-tap anywhere to add your first idea</div>
         </div>
@@ -235,6 +267,10 @@ export class Editor {
           <button class="tb-btn" data-action="edit-label">Label</button>
         </div>
         <div class="pen-bar" role="toolbar" aria-label="Pen" hidden>
+          <div class="bar-group segmented" role="group" aria-label="What the pen does">
+            <button class="tb-btn" data-pen-kind="draw" title="Draw: everything is just ink">✎ Draw</button>
+            <button class="tb-btn" data-pen-kind="idea" title="Idea: circle ink to make it an idea; draw a line between ideas to connect them">◯ Idea</button>
+          </div>
           <div class="bar-group swatches" role="group" aria-label="Ink colour">
             ${INK_COLORS.map((c) => `<button class="swatch ink-swatch ink-swatch-${c}" data-ink-color="${c}" title="${c === "ink" ? "black" : c}" aria-label="${c === "ink" ? "black" : c} ink"></button>`).join("")}
           </div>
@@ -279,7 +315,9 @@ export class Editor {
             <li><b>Pan:</b> drag empty space. <b>Zoom:</b> mouse wheel or pinch.</li>
             <li><b>Style a line:</b> tap it to select it. A bar appears to set arrows, reverse direction, dashed/dotted, and colour.</li>
             <li><b>Share:</b> Export saves a PNG image, a PDF, or a Markdown outline of the map.</li>
-            <li><b>Write &amp; draw:</b> press ✎ Pen (or <kbd>P</kbd>). With an Apple Pencil or tablet pen you can just write on empty space at any time. Strokes written close together become one idea. In pen mode, draw a line from one idea to another to connect them; outside pen mode the pen moves ideas like a finger. Fingers still pan and zoom.</li>
+            <li><b>Write &amp; draw:</b> press ✎ Pen (or <kbd>P</kbd>). With an Apple Pencil or tablet pen you can write on empty space at any time; fingers still pan and zoom.</li>
+            <li><b>Draw / Idea:</b> in <b>✎ Draw</b> everything is just ink. In <b>◯ Idea</b>, draw a loop around ink to turn it into an idea, and draw a line from one idea to another to connect them.</li>
+            <li><b>Handwriting and text:</b> double-tap a handwritten idea to type text under it; the view button in the toolbar shows both, handwriting only, or text only.</li>
             <li><b>Idea extras:</b> select an idea for colours, a to-do checkbox, a 📝 note, a 🔗 web link, an 🖼 image, or ↗ a link to another map.</li>
             <li><b>Search:</b> 🔍 or <kbd>Ctrl</kbd>+<kbd>F</kbd>; <kbd>Enter</kbd> jumps to the next match.</li>
             <li><b>Delete:</b> select, then <kbd>Del</kbd> or ⌫. <b>Undo:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd>.</li>
@@ -305,6 +343,8 @@ export class Editor {
     this.penBar = q(".pen-bar");
     this.penButton = q('.toolbar [data-action="pen"]');
     this.liveInk = q(".live-ink");
+    this.looseInkGroup = q(".loose-ink");
+    this.inkViewButton = q('[data-action="ink-view"]');
     this.notePanel = q(".note-panel");
     this.noteText = q(".note-text");
     this.imageInput = q(".image-input");
@@ -353,6 +393,13 @@ export class Editor {
       if (arrowBtn) return this.styleSelectedEdge((edge) => (edge.arrow = arrowBtn.dataset.edgeArrow as ArrowMode));
       const styleBtn = t.closest<HTMLElement>("[data-edge-style]");
       if (styleBtn) return this.styleSelectedEdge((edge) => (edge.style = styleBtn.dataset.edgeStyle as LineStyle));
+      const penKindBtn = t.closest<HTMLElement>("[data-pen-kind]");
+      if (penKindBtn) {
+        this.penKind = penKindBtn.dataset.penKind === "idea" ? "idea" : "draw";
+        localStorage.setItem(PEN_KIND_KEY, this.penKind);
+        this.eraser = false;
+        return this.render();
+      }
       const inkColorBtn = t.closest<HTMLElement>("[data-ink-color]");
       if (inkColorBtn) {
         this.inkColor = inkColorBtn.dataset.inkColor as InkColor;
@@ -415,12 +462,18 @@ export class Editor {
   }
 
   private get content(): MapContent {
-    return { nodes: this.map.nodes, edges: this.map.edges };
+    return { nodes: this.map.nodes, edges: this.map.edges, ink: this.looseInk };
   }
 
   private set content(c: MapContent) {
     this.map.nodes = c.nodes;
     this.map.edges = c.edges;
+    this.map.ink = c.ink ?? [];
+  }
+
+  /** Loose drawings on the canvas (world coordinates). */
+  private get looseInk(): InkStroke[] {
+    return (this.map.ink ??= []);
   }
 
   // ---------------------------------------------------------------- actions
@@ -452,6 +505,12 @@ export class Editor {
         break;
       case "pen":
         this.setPenMode(!this.penMode);
+        break;
+      case "ink-view":
+        this.inkView = INK_VIEWS[(INK_VIEWS.indexOf(this.inkView) + 1) % INK_VIEWS.length];
+        localStorage.setItem(INK_VIEW_KEY, this.inkView);
+        this.render();
+        this.render(); // sizes change with the view; second pass re-routes the lines
         break;
       case "eraser":
         this.eraser = !this.eraser;
@@ -796,15 +855,20 @@ export class Editor {
     this.commitEdit();
     this.penMode = on;
     this.eraser = false;
-    this.lastInk = null;
     if (on) this.selection = null;
     this.render();
+  }
+
+  /** Is an idea's handwriting on screen? (The text-only view hides it.) */
+  private inkShown(node: IdeaNode): boolean {
+    const svg = this.nodeEls.get(node.id)?.querySelector<SVGSVGElement>(".node-ink");
+    return !!svg && !svg.hasAttribute("hidden") && svg.getClientRects().length > 0;
   }
 
   /** World position of an idea's ink coordinate origin (where local 0,0 is drawn). */
   private inkOrigin(node: IdeaNode): Point {
     const svg = this.nodeEls.get(node.id)?.querySelector<SVGSVGElement>(".node-ink");
-    if (!svg || svg.hasAttribute("hidden") || !svg.dataset.vb) return { x: node.x, y: node.y };
+    if (!svg || !this.inkShown(node) || !svg.dataset.vb) return { x: node.x, y: node.y };
     const [vx, vy] = svg.dataset.vb.split(",").map(Number);
     const r = svg.getBoundingClientRect();
     const c = this.canvas.getBoundingClientRect();
@@ -827,60 +891,68 @@ export class Editor {
     this.render();
   }
 
+  private setLassoHits(hits: number[]): void {
+    if (hits.length === this.lassoHits.length && hits.every((h, i) => h === this.lassoHits[i])) return;
+    const paths = this.looseInkGroup.children;
+    for (const i of this.lassoHits) paths[i]?.classList.remove("lasso-hit");
+    for (const i of hits) paths[i]?.classList.add("lasso-hit");
+    this.lassoHits = hits;
+  }
+
   private finishInk(points: number[], startNode: string | undefined, e: PointerEvent): void {
-    const now = performance.now();
-    // 1. A line drawn from one idea to another connects them.
-    const endEl = this.nodeAtClientPoint(e.clientX, e.clientY);
-    const endNode = endEl?.dataset.id;
-    let length = 0;
-    for (let i = 2; i < points.length; i += 2) length += Math.hypot(points[i] - points[i - 2], points[i + 1] - points[i - 1]);
-    if (startNode && endNode && startNode !== endNode && length * this.map.viewport.zoom > 40) {
-      const existing = this.content.edges.find(
-        (x) => (x.from === startNode && x.to === endNode) || (x.from === endNode && x.to === startNode),
-      );
-      if (existing) this.selection = { kind: "edge", id: existing.id };
-      else {
-        this.history.record(this.content);
-        const edge = addEdge(this.content, startNode, endNode);
-        if (edge) this.selection = { kind: "edge", id: edge.id };
-        this.markDirty(true);
+    const stroke: InkStroke = { c: this.inkColor, w: this.inkWidth, p: points.map((v) => Math.round(v * 10) / 10) };
+
+    if (this.penKind === "idea") {
+      // 1. A line drawn from one idea to another connects them.
+      const endNode = this.nodeAtClientPoint(e.clientX, e.clientY)?.dataset.id;
+      let length = 0;
+      for (let i = 2; i < points.length; i += 2) length += Math.hypot(points[i] - points[i - 2], points[i + 1] - points[i - 1]);
+      if (startNode && endNode && startNode !== endNode && length * this.map.viewport.zoom > 40) {
+        const existing = this.content.edges.find(
+          (x) => (x.from === startNode && x.to === endNode) || (x.from === endNode && x.to === startNode),
+        );
+        if (existing) this.selection = { kind: "edge", id: existing.id };
+        else {
+          this.history.record(this.content);
+          const edge = addEdge(this.content, startNode, endNode);
+          if (edge) this.selection = { kind: "edge", id: edge.id };
+          this.markDirty(true);
+        }
+        this.render();
+        return;
       }
-      this.lastInk = null;
-      this.render();
-      return;
+      // 2. A loop around loose ink turns that ink into one idea. The loop itself goes away.
+      const inside = strokesInsideLoop(points, this.looseInk, 40 / this.map.viewport.zoom);
+      if (inside.length) {
+        this.groupIntoIdea(inside);
+        return;
+      }
     }
 
-    // 2. Otherwise it's writing/drawing: add to the idea it started on, or to the idea just
-    //    written (if close by and recent), or start a new idea.
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (let i = 0; i < points.length; i += 2) {
-      minX = Math.min(minX, points[i]);
-      maxX = Math.max(maxX, points[i]);
-      minY = Math.min(minY, points[i + 1]);
-      maxY = Math.max(maxY, points[i + 1]);
-    }
-    let target = startNode ? findNode(this.content, startNode) : undefined;
-    if (!target && this.lastInk && now - this.lastInk.time < 4000) {
-      const last = findNode(this.content, this.lastInk.id);
-      const s = last && this.sizes.get(last.id);
-      if (last && s) {
-        const gapX = Math.max(0, last.x - s.w / 2 - maxX, minX - (last.x + s.w / 2));
-        const gapY = Math.max(0, last.y - s.h / 2 - maxY, minY - (last.y + s.h / 2));
-        if (gapX < 70 && gapY < 50) target = last;
-      }
-    }
+    // 3. Everything else is a drawing on the canvas.
     this.history.record(this.content);
-    if (!target) {
-      target = addNode(this.content, (minX + maxX) / 2, (minY + maxY) / 2);
-      this.render();
-    }
-    const node = target;
-    const width = this.inkWidth; // world units, so ink scales with zoom like everything else
+    this.looseInk.push(stroke);
+    this.render();
+    this.markDirty(true);
+  }
+
+  /** Moves loose strokes into a new idea, keeping them exactly where they were drawn. */
+  private groupIntoIdea(indexes: number[]): void {
+    this.history.record(this.content);
+    const take = new Set(indexes);
+    const strokes = this.looseInk.filter((_, i) => take.has(i));
+    this.map.ink = this.looseInk.filter((_, i) => !take.has(i));
+    const b = inkBounds(strokes)!;
+    const node = addNode(this.content, (b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2);
+    this.render();
     this.changeInk(node, (origin) => {
-      const local = points.map((v, i) => Math.round((v - (i % 2 === 0 ? origin.x : origin.y)) * 10) / 10);
-      node.ink = [...(node.ink ?? []), { c: this.inkColor, w: width, p: local }];
+      node.ink = strokes.map((st) => ({
+        ...st,
+        p: st.p.map((v, i) => Math.round((v - (i % 2 === 0 ? origin.x : origin.y)) * 10) / 10),
+      }));
     });
-    this.lastInk = { id: node.id, time: now };
+    this.selection = { kind: "node", id: node.id };
+    this.render();
     this.markDirty(true);
   }
 
@@ -889,24 +961,51 @@ export class Editor {
     if (g.type !== "erase") return;
     const w = screenToWorld(this.map.viewport, p);
     const r = 10 / this.map.viewport.zoom;
+    const record = () => {
+      if (!g.recorded) {
+        this.history.record(this.content);
+        g.recorded = true;
+      }
+    };
+    // Loose drawings
+    const keepLoose = this.looseInk.filter((st) => !strokeHit(st, w.x, w.y, r));
+    if (keepLoose.length !== this.looseInk.length) {
+      record();
+      this.map.ink = keepLoose;
+      this.render();
+    }
+    // Handwriting inside ideas (only where it's visible)
     for (const node of [...this.map.nodes]) {
-      if (!node.ink?.length) continue;
+      if (!node.ink?.length || !this.inkShown(node)) continue;
       const s = this.sizes.get(node.id);
       if (s && (Math.abs(w.x - node.x) > s.w / 2 + r || Math.abs(w.y - node.y) > s.h / 2 + r)) continue;
       const origin = this.inkOrigin(node);
       const lx = w.x - origin.x, ly = w.y - origin.y;
       const keep = node.ink.filter((st) => !strokeHit(st, lx, ly, r));
       if (keep.length === node.ink.length) continue;
-      if (!g.recorded) {
-        this.history.record(this.content);
-        g.recorded = true;
-      }
+      record();
       this.changeInk(node, () => {
         if (keep.length) node.ink = keep;
         else delete node.ink;
         if (!nodeHasContent(node)) deleteNode(this.content, node.id);
       });
     }
+  }
+
+  private renderLooseInk(): void {
+    const ink = this.looseInk;
+    if (this.looseDrawn.ref === ink && this.looseDrawn.len === ink.length) return;
+    this.looseDrawn = { ref: ink, len: ink.length };
+    this.lassoHits = [];
+    this.looseInkGroup.replaceChildren(
+      ...ink.map((st) => {
+        const path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("d", strokePath(st.p));
+        path.setAttribute("class", `ink-${st.c}`);
+        path.setAttribute("stroke-width", String(st.w));
+        return path;
+      }),
+    );
   }
 
   // ---------------------------------------------------------------- search
@@ -1070,10 +1169,13 @@ export class Editor {
   }
 
   private boxes(): Box[] {
-    return this.map.nodes.map((n) => {
+    const boxes = this.map.nodes.map((n) => {
       const s = this.sizes.get(n.id) ?? { w: 120, h: 40 };
       return { x: n.x, y: n.y, w: s.w, h: s.h };
     });
+    const b = this.looseInk.length ? inkBounds(this.looseInk) : null;
+    if (b) boxes.push({ x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2, w: b.maxX - b.minX, h: b.maxY - b.minY });
+    return boxes;
   }
 
   /** Pans so that a world point is comfortably on screen. */
@@ -1231,10 +1333,7 @@ export class Editor {
     const isPen = e.pointerType === "pen";
     if (isPen) this.penSeen = true;
     const onEmpty = !nodeEl && !edgeEl;
-    // Writing straight on over the idea just written keeps writing (instead of moving it).
-    const continuing =
-      isPen && !handle && !!nodeEl && !!this.lastInk && this.lastInk.id === nodeEl.dataset.id && performance.now() - this.lastInk.time < 4000;
-    const drawing = !middle && ((this.penMode && !(e.pointerType === "touch" && this.penSeen)) || (isPen && (onEmpty || continuing)));
+    const drawing = !middle && ((this.penMode && !(e.pointerType === "touch" && this.penSeen)) || (isPen && onEmpty));
     if (drawing) {
       const eraserTip = isPen && (e.buttons & 32) !== 0; // tablet pens: the eraser end
       if (eraserTip || (this.penMode && this.eraser)) {
@@ -1246,6 +1345,7 @@ export class Editor {
         this.liveInk.setAttribute("stroke-width", String(this.inkWidth));
         this.liveInk.setAttribute("class", `live-ink ink-${this.inkColor}`);
         this.liveInk.setAttribute("d", strokePath([w.x, w.y]));
+        this.lassoHits = [];
       }
       return;
     }
@@ -1328,6 +1428,10 @@ export class Editor {
           if (Math.hypot(w.x - g.points[n - 2], w.y - g.points[n - 1]) >= minStep) g.points.push(w.x, w.y);
         }
         this.liveInk.setAttribute("d", strokePath(g.points));
+        if (this.penKind === "idea" && performance.now() - this.lassoCheckAt > 60) {
+          this.lassoCheckAt = performance.now();
+          this.setLassoHits(strokesInsideLoop(g.points, this.looseInk, 40 / this.map.viewport.zoom));
+        }
         break;
       }
       case "erase":
@@ -1356,6 +1460,7 @@ export class Editor {
 
     if (g.type === "ink") {
       this.liveInk.setAttribute("d", "");
+      this.setLassoHits([]);
       if (!cancelled) this.finishInk(g.points, g.startNode, e);
       return;
     }
@@ -1708,7 +1813,17 @@ export class Editor {
       for (const b of this.penBar.querySelectorAll<HTMLElement>("[data-ink-width]"))
         b.setAttribute("aria-pressed", String(!this.eraser && Number(b.dataset.inkWidth) === this.inkWidth));
       this.penBar.querySelector('[data-action="eraser"]')!.setAttribute("aria-pressed", String(this.eraser));
+      for (const b of this.penBar.querySelectorAll<HTMLElement>("[data-pen-kind]"))
+        b.setAttribute("aria-pressed", String(b.dataset.penKind === this.penKind));
     }
+    this.canvas.classList.toggle("pen-idea", this.penKind === "idea");
+    this.renderLooseInk();
+    const anyHandwriting = this.map.nodes.some((n) => n.ink?.length);
+    this.inkViewButton.hidden = !anyHandwriting;
+    this.inkViewButton.textContent = INK_VIEW_LABEL[this.inkView];
+    this.inkViewButton.title = INK_VIEW_TITLE[this.inkView] + " (click to change)";
+    this.canvas.classList.toggle("view-ink", this.inkView === "ink");
+    this.canvas.classList.toggle("view-text", this.inkView === "text");
     if (selNode) {
       for (const b of this.nodeBar.querySelectorAll<HTMLElement>("[data-node-color]"))
         b.setAttribute("aria-pressed", String(b.dataset.nodeColor === (selNode.color ?? "white")));
@@ -1732,7 +1847,7 @@ export class Editor {
         b.setAttribute("aria-pressed", String(b.dataset.edgeColor === selEdge.color));
       this.edgeBar.querySelector<HTMLButtonElement>('[data-action="reverse"]')!.disabled = selEdge.arrow !== "forward";
     }
-    this.hint.hidden = this.map.nodes.length > 0;
+    this.hint.hidden = this.map.nodes.length > 0 || this.looseInk.length > 0;
     this.applyViewport();
   }
 

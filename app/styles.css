@@ -722,3 +722,16 @@ html, body { background: var(--paper); color: var(--ink); }
 .pen-size .dot[data-size="3.5"] { width: 7px; height: 7px; }
 .pen-size .dot[data-size="6"] { width: 11px; height: 11px; }
 .pen-bar .tb-btn[aria-pressed="true"], .toolbar [data-action="pen"][aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+
+/* loose drawings sit above ideas, like ink on a page */
+.ink-layer { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+.loose-ink path { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.loose-ink path.lasso-hit { filter: drop-shadow(0 0 3px var(--accent)); opacity: 0.75; }
+.bar-group.segmented { gap: 0; }
+.bar-group.segmented .tb-btn:first-child { border-radius: 10px 0 0 10px; }
+.bar-group.segmented .tb-btn:last-child { border-radius: 0 10px 10px 0; margin-left: -1px; }
+
+/* handwriting / text view */
+.canvas.view-text .node.has-ink:not(.no-text):not(.editing) .node-ink { display: none; }
+.canvas.view-ink .node.has-ink:not(.editing) .node-text { display: none; }
+.canvas.view-ink .node.has-ink:not(.editing) .node-body:has(.node-check[hidden]) { display: none; }

@@ -103,12 +103,15 @@ export interface MindMap {
   /** Which notebook (folder) the map lives in. Empty = none. */
   notebook?: string;
   tags?: string[];
+  /** Loose handwriting and drawings on the canvas (not inside an idea), in world coordinates. */
+  ink?: InkStroke[];
 }
 
 /** Just the editable content of a map: what undo/redo snapshots. */
 export interface MapContent {
   nodes: IdeaNode[];
   edges: Connection[];
+  ink?: InkStroke[];
 }
 
 export const MIN_ZOOM = 0.15;
@@ -136,7 +139,7 @@ export function createMap(title = "Untitled map"): MindMap {
 
 /** Deep copy: ideas contain nested data (ink, images) that later edits must not share. */
 export function cloneContent(c: MapContent): MapContent {
-  return structuredClone({ nodes: c.nodes, edges: c.edges });
+  return structuredClone({ nodes: c.nodes, edges: c.edges, ink: c.ink ?? [] });
 }
 
 /** True if an idea has anything worth keeping (text, handwriting, or an image). */
@@ -388,6 +391,7 @@ export function parseMap(raw: unknown): MindMap | null {
     .filter((n) => n && typeof n.id === "string" && Number.isFinite(n.x) && Number.isFinite(n.y))
     .map(parseNode);
   const ids = new Set(nodes.map((n) => n.id));
+  const looseInk = parseInk(m.ink);
   const edges: Connection[] = m.edges
     .filter((e) => e && typeof e.id === "string" && ids.has(e.from) && ids.has(e.to))
     .map((e) => ({
@@ -419,6 +423,7 @@ export function parseMap(raw: unknown): MindMap | null {
     ...(Array.isArray(m.tags) && cleanTags(m.tags.filter((t) => typeof t === "string")).length
       ? { tags: cleanTags(m.tags.filter((t) => typeof t === "string")) }
       : {}),
+    ...(looseInk.length ? { ink: looseInk } : {}),
   };
 }
 
@@ -441,17 +446,50 @@ function parseNode(n: IdeaNode): IdeaNode {
     out.image = { src: img.src, w: img.w, h: img.h };
   }
   if (typeof n.mapLink === "string" && n.mapLink) out.mapLink = n.mapLink;
-  if (Array.isArray(n.ink)) {
-    let budget = MAX_INK_POINTS;
-    const ink = n.ink
-      .filter((s) => s && Array.isArray(s.p) && s.p.length >= 2 && s.p.length % 2 === 0 && s.p.every(Number.isFinite))
-      .map((s) => ({
-        c: (INK_COLORS as readonly string[]).includes(s.c) ? s.c : "ink",
-        w: Number.isFinite(s.w) ? Math.min(30, Math.max(0.5, s.w)) : 3,
-        p: s.p,
-      }))
-      .filter((s) => (budget -= s.p.length) >= 0);
-    if (ink.length) out.ink = ink;
+  const ink = parseInk(n.ink);
+  if (ink.length) out.ink = ink;
+  return out;
+}
+
+function parseInk(raw: unknown): InkStroke[] {
+  if (!Array.isArray(raw)) return [];
+  let budget = MAX_INK_POINTS;
+  return (raw as InkStroke[])
+    .filter((s) => s && Array.isArray(s.p) && s.p.length >= 2 && s.p.length % 2 === 0 && s.p.every(Number.isFinite))
+    .map((s) => ({
+      c: (INK_COLORS as readonly string[]).includes(s.c) ? s.c : "ink",
+      w: Number.isFinite(s.w) ? Math.min(30, Math.max(0.5, s.w)) : 3,
+      p: s.p,
+    }))
+    .filter((s) => (budget -= s.p.length) >= 0);
+}
+
+/** Is a point inside a closed polygon given as flat [x0, y0, x1, y1, …]? (ray casting) */
+export function pointInPolygon(x: number, y: number, poly: number[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 2; i < poly.length; j = i, i += 2) {
+    const xi = poly[i], yi = poly[i + 1], xj = poly[j], yj = poly[j + 1];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
   }
+  return inside;
+}
+
+/**
+ * If a stroke is a closed loop, returns the indexes of the strokes it goes around
+ * (most of each stroke's points inside). Otherwise, or if it surrounds nothing, returns [].
+ * `closeGap` is how far apart the ends may be, in the same units as the points.
+ */
+export function strokesInsideLoop(loop: number[], strokes: InkStroke[], closeGap: number): number[] {
+  if (loop.length < 16) return [];
+  let perimeter = 0;
+  for (let i = 2; i < loop.length; i += 2) perimeter += Math.hypot(loop[i] - loop[i - 2], loop[i + 1] - loop[i - 1]);
+  const gap = Math.hypot(loop[0] - loop[loop.length - 2], loop[1] - loop[loop.length - 1]);
+  if (gap > Math.max(closeGap, perimeter * 0.18) || gap > perimeter * 0.4) return [];
+  const out: number[] = [];
+  strokes.forEach((s, idx) => {
+    let inside = 0;
+    for (let i = 0; i < s.p.length; i += 2) if (pointInPolygon(s.p[i], s.p[i + 1], loop)) inside++;
+    if (inside / (s.p.length / 2) >= 0.75) out.push(idx);
+  });
   return out;
 }
