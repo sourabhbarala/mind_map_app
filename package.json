@@ -10,7 +10,7 @@
     "serve": "node scripts/serve.mjs",
     "dev": "tsc && node scripts/serve.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "test": "tsc && node --test tests/"
+    "test": "tsc && node --test \"tests/*.test.mjs\""
   },
   "devDependencies": {
     "typescript": "7.0.2"

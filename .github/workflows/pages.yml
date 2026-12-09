@@ -27,8 +27,11 @@ jobs:
           node-version: 24
       # --ignore-scripts: packages may not run code at install time.
       - run: npm ci --ignore-scripts
-      # Compiles TypeScript into app/js and runs the unit tests; a failure stops the deploy.
-      - run: npm test
+      # Compile TypeScript into app/js, then run the unit tests. A failure stops the deploy.
+      - name: Build
+        run: npx tsc
+      - name: Unit tests
+        run: node --test "tests/*.test.mjs"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: app
