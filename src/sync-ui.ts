@@ -110,10 +110,13 @@ export function openSyncDialog(onConnected: () => void): void {
         <summary>How do I get these?</summary>
         <ol>
           <li>On GitHub, create a new repository, for example <code>mind-maps-data</code>, and choose <b>Private</b>.</li>
-          <li>Open <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Settings → Developer settings → Fine-grained tokens → Generate new token</a>.</li>
+          <li>On GitHub, click your profile picture → <b>Settings</b>. At the very bottom of the left sidebar, click <b>Developer settings</b>.</li>
+          <li>Under <b>Personal access tokens</b>, click <b>Fine-grained tokens</b> → <b>Generate new token</b>
+              (<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">direct link</a>).</li>
+          <li>Give it a name (e.g. <code>mindmap-ipad</code>) and an expiration (e.g. 90 days).</li>
           <li>Under <b>Repository access</b> choose <b>Only select repositories</b> and pick that repository.</li>
-          <li>Under <b>Permissions → Repository permissions</b> set <b>Contents</b> to <b>Read and write</b>.</li>
-          <li>Generate the token, copy it, and paste it here. Repeat on each device (or reuse the same token).</li>
+          <li>Under <b>Permissions</b>, set <b>Contents</b> to <b>Read and write</b>. Leave everything else.</li>
+          <li>Click <b>Generate token</b>, copy it (GitHub shows it only once), and paste it here. Use a separate token on each device.</li>
         </ol>
         <p class="dialog-note">The token is stored only in this browser on this device, and it can only touch that one repository.</p>
       </details>
