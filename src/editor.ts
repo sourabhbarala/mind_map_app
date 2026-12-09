@@ -30,6 +30,14 @@ import { History } from "./history.js";
 import { saveMap } from "./storage.js";
 import { exportMap, type ExportFormat } from "./export.js";
 import { dashFor } from "./render-image.js";
+import { searchMap, type Hit } from "./search.js";
+
+export interface EditorOptions {
+  /** Idea to select and centre on when the map opens (from a search result). */
+  focusId?: string;
+  /** Opens another map (for ideas that link to a map). */
+  onOpenMap?: (id: string) => void;
+}
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 /** Screen pixels a pointer must move before a press becomes a drag. */
@@ -99,10 +107,17 @@ export class Editor {
   private saveTimer: number | undefined;
   private cleanups: Array<() => void> = [];
 
+  private searchBar!: HTMLElement;
+  private searchInput!: HTMLInputElement;
+  private searchCount!: HTMLElement;
+  private searchHits: Hit[] = [];
+  private searchIndex = 0;
+
   constructor(
     private root: HTMLElement,
     private map: MindMap,
     private onExit: () => void,
+    opts: EditorOptions = {},
   ) {
     this.build();
     this.render();
@@ -113,6 +128,12 @@ export class Editor {
       const r = this.canvas.getBoundingClientRect();
       this.map.viewport = { x: r.width / 2, y: r.height / 2, zoom: 1 };
       this.applyViewport();
+    }
+    const focus = opts.focusId ? findNode(this.content, opts.focusId) : undefined;
+    if (focus) {
+      this.selection = { kind: "node", id: focus.id };
+      this.centerOn(focus);
+      this.render();
     }
   }
 
@@ -131,6 +152,7 @@ export class Editor {
             <button class="tb-btn icon" data-action="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
             <button class="tb-btn icon" data-action="delete" title="Delete selected (Del)" aria-label="Delete">⌫</button>
             <button class="tb-btn icon" data-action="fit" title="Fit map to screen" aria-label="Fit to screen">⤢</button>
+            <button class="tb-btn icon" data-action="search" title="Search this map (Ctrl+F)" aria-label="Search this map">🔍</button>
             <button class="tb-btn" data-action="export-menu" title="Export as image, PDF or outline" aria-haspopup="menu">Export</button>
             <button class="tb-btn icon" data-action="help" title="How to use" aria-label="Help">?</button>
           </div>
@@ -140,6 +162,13 @@ export class Editor {
             <button class="menu-item" role="menuitem" data-export="md"><b>Markdown outline</b><span>The ideas as an indented text list</span></button>
           </div>
         </header>
+        <div class="search-bar" role="search" hidden>
+          <input class="search-input" type="search" placeholder="Search this map" aria-label="Search this map" enterkeyhint="search" autocomplete="off">
+          <span class="search-count" aria-live="polite"></span>
+          <button class="tb-btn icon" data-action="search-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">▲</button>
+          <button class="tb-btn icon" data-action="search-next" title="Next match (Enter)" aria-label="Next match">▼</button>
+          <button class="tb-btn icon" data-action="search-close" title="Close search (Esc)" aria-label="Close search">✕</button>
+        </div>
         <div class="canvas">
           <div class="world">
             <svg class="edges" width="1" height="1"><g class="edge-layer"></g><line class="temp-link" visibility="hidden"></line></svg>
@@ -199,6 +228,20 @@ export class Editor {
     this.deleteBtn = q('.toolbar [data-action="delete"]');
     this.edgeBar = q(".edge-bar");
     this.exportMenu = q(".export-menu");
+    this.searchBar = q(".search-bar");
+    this.searchInput = q(".search-input");
+    this.searchCount = q(".search-count");
+    this.on(this.searchInput, "input", () => this.runSearch(false));
+    this.on(this.searchInput, "keydown", (ev) => {
+      const e = ev as KeyboardEvent;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this.gotoHit(this.searchIndex + (e.shiftKey ? -1 : 1));
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        this.closeSearch();
+      }
+    });
     this.hint = q(".empty-hint");
     this.help = q(".help-panel");
     this.status = q(".save-status");
@@ -306,6 +349,19 @@ export class Editor {
       case "edit-label":
         if (this.selection?.kind === "edge") this.startEdit("edge", this.selection.id, false);
         break;
+      case "search":
+        if (this.searchBar.hidden) this.openSearch();
+        else this.closeSearch();
+        break;
+      case "search-next":
+        this.gotoHit(this.searchIndex + 1);
+        break;
+      case "search-prev":
+        this.gotoHit(this.searchIndex - 1);
+        break;
+      case "search-close":
+        this.closeSearch();
+        break;
       case "export-menu":
         this.commitEdit();
         this.exportMenu.hidden = !this.exportMenu.hidden;
@@ -347,6 +403,73 @@ export class Editor {
       console.error(err);
       alert("Sorry, the export failed. If the map is very large, try the Markdown outline.");
     }
+  }
+
+  // ---------------------------------------------------------------- search
+
+  private openSearch(): void {
+    this.commitEdit();
+    this.searchBar.hidden = false;
+    this.searchInput.focus();
+    this.searchInput.select();
+    this.runSearch(false);
+  }
+
+  private closeSearch(): void {
+    this.searchBar.hidden = true;
+    this.searchHits = [];
+    this.searchInput.blur();
+    this.render();
+  }
+
+  /** Re-runs the search. keepPlace: stay on the same match (used after edits), else jump to the first. */
+  private runSearch(keepPlace: boolean): void {
+    const current = this.searchHits[this.searchIndex];
+    this.searchHits = this.searchBar.hidden ? [] : searchMap(this.map, this.searchInput.value);
+    if (keepPlace && current) {
+      const i = this.searchHits.findIndex((h) => h.id === current.id);
+      this.searchIndex = i >= 0 ? i : 0;
+      this.updateSearchCount();
+      return;
+    }
+    this.searchIndex = 0;
+    if (this.searchHits.length) this.gotoHit(0);
+    else {
+      this.updateSearchCount();
+      this.render();
+    }
+  }
+
+  private updateSearchCount(): void {
+    const n = this.searchHits.length;
+    this.searchCount.textContent = !this.searchInput.value.trim() ? "" : n ? `${this.searchIndex + 1} of ${n}` : "No matches";
+    this.searchCount.classList.toggle("none", !!this.searchInput.value.trim() && n === 0);
+  }
+
+  private gotoHit(i: number): void {
+    const n = this.searchHits.length;
+    if (!n) return;
+    this.searchIndex = ((i % n) + n) % n;
+    const hit = this.searchHits[this.searchIndex];
+    if (hit.kind === "node") {
+      const node = findNode(this.content, hit.id);
+      if (node) this.centerOn(node);
+    } else {
+      const e = findEdge(this.content, hit.id);
+      const a = e && findNode(this.content, e.from), b = e && findNode(this.content, e.to);
+      if (a && b) this.centerOn({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+    }
+    this.updateSearchCount();
+    this.render();
+  }
+
+  /** Moves the view so a world point is in the middle of the screen (zooming in if very far out). */
+  private centerOn(p: Point): void {
+    const r = this.canvas.getBoundingClientRect();
+    const zoom = Math.max(this.map.viewport.zoom, 0.8);
+    this.map.viewport = { zoom, x: r.width / 2 - p.x * zoom, y: r.height / 2 - p.y * zoom };
+    this.applyViewport();
+    this.markDirty(false);
   }
 
   private undo(): void {
@@ -846,11 +969,16 @@ export class Editor {
       }
       return;
     }
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === "f") {
+      e.preventDefault(); // our search instead of the browser's, which can't move the canvas
+      this.openSearch();
+      return;
+    }
     const t = e.target as HTMLElement | null;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
 
-    const mod = e.ctrlKey || e.metaKey;
-    const key = e.key.toLowerCase();
     if (mod && key === "z") {
       e.preventDefault();
       if (e.shiftKey) this.redo();
@@ -886,6 +1014,18 @@ export class Editor {
     const sel = this.selection;
     const ed = this.editing;
 
+    // Search highlights (kept in step with edits while the search bar is open).
+    if (!this.searchBar.hidden && this.searchInput.value.trim()) {
+      const before = this.searchHits.map((h) => h.id).join();
+      this.searchHits = searchMap(this.map, this.searchInput.value);
+      if (this.searchHits.map((h) => h.id).join() !== before) {
+        this.searchIndex = Math.min(this.searchIndex, Math.max(0, this.searchHits.length - 1));
+        this.updateSearchCount();
+      }
+    }
+    const hitIds = new Set(this.searchHits.map((h) => h.id));
+    const currentHit = this.searchHits[this.searchIndex]?.id;
+
     // Ideas
     const seenNodes = new Set<string>();
     for (const node of this.map.nodes) {
@@ -906,6 +1046,8 @@ export class Editor {
         textEl.textContent = node.text;
       }
       el.classList.toggle("selected", sel?.kind === "node" && sel.id === node.id);
+      el.classList.toggle("search-hit", hitIds.has(node.id));
+      el.classList.toggle("search-current", currentHit === node.id);
     }
     for (const [id, el] of this.nodeEls) {
       if (!seenNodes.has(id)) {
@@ -964,6 +1106,8 @@ export class Editor {
       const editingThis = ed?.kind === "edge" && ed.id === edge.id;
       els.g.classList.toggle("selected", selected);
       els.label.classList.toggle("selected", selected);
+      els.label.classList.toggle("search-hit", hitIds.has(edge.id));
+      els.label.classList.toggle("search-current", currentHit === edge.id);
       els.label.style.left = `${geo.mid.x}px`;
       els.label.style.top = `${geo.mid.y}px`;
       if (!editingThis && els.label.textContent !== edge.label) els.label.textContent = edge.label;

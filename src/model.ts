@@ -1,11 +1,60 @@
 // Core data model for a mind map. Pure logic: no DOM access, so it can be unit-tested in Node.
 
+export const NODE_COLORS = ["white", "yellow", "blue", "green", "pink", "purple"] as const;
+export type NodeColor = (typeof NODE_COLORS)[number];
+/** Fill colours of ideas in exports (the light/paper look). On screen, CSS themes decide. */
+export const NODE_COLOR_VALUES: Record<NodeColor, string> = {
+  white: "#ffffff",
+  yellow: "#fff3bf",
+  blue: "#dbe4ff",
+  green: "#d3f9d8",
+  pink: "#ffdeeb",
+  purple: "#eebefa",
+};
+
+export const INK_COLORS = ["ink", "blue", "red", "green"] as const;
+export type InkColor = (typeof INK_COLORS)[number];
+/** Ink colours in exports. On screen "ink" follows the theme's text colour. */
+export const INK_COLOR_VALUES: Record<InkColor, string> = {
+  ink: "#2b2a27",
+  blue: "#3b5bdb",
+  red: "#e03131",
+  green: "#2f9e44",
+};
+
+/** One pen stroke. Points are x,y pairs in the idea's own drawing coordinates. */
+export interface InkStroke {
+  c: InkColor;
+  /** Pen width. */
+  w: number;
+  p: number[];
+}
+
+export interface IdeaImage {
+  /** A data: URL (JPEG/PNG), so images travel inside the map file. */
+  src: string;
+  w: number;
+  h: number;
+}
+
 export interface IdeaNode {
   id: string;
   /** Centre of the idea, in world coordinates. */
   x: number;
   y: number;
   text: string;
+  color?: NodeColor;
+  /** A longer note hidden behind the idea. */
+  note?: string;
+  /** A web link (http/https only). */
+  link?: string;
+  /** To-do checkbox. */
+  task?: "todo" | "done";
+  image?: IdeaImage;
+  /** Id of another map this idea opens. */
+  mapLink?: string;
+  /** Handwriting / sketch. Drawn above the text. */
+  ink?: InkStroke[];
 }
 
 export type ArrowMode = "none" | "forward" | "both";
@@ -51,6 +100,9 @@ export interface MindMap {
   nodes: IdeaNode[];
   edges: Connection[];
   viewport: Viewport;
+  /** Which notebook (folder) the map lives in. Empty = none. */
+  notebook?: string;
+  tags?: string[];
 }
 
 /** Just the editable content of a map: what undo/redo snapshots. */
@@ -82,11 +134,85 @@ export function createMap(title = "Untitled map"): MindMap {
   };
 }
 
+/** Deep copy: ideas contain nested data (ink, images) that later edits must not share. */
 export function cloneContent(c: MapContent): MapContent {
-  return {
-    nodes: c.nodes.map((n) => ({ ...n })),
-    edges: c.edges.map((e) => ({ ...e })),
-  };
+  return structuredClone({ nodes: c.nodes, edges: c.edges });
+}
+
+/** True if an idea has anything worth keeping (text, handwriting, or an image). */
+export function nodeHasContent(n: IdeaNode): boolean {
+  return n.text.trim() !== "" || (n.ink?.length ?? 0) > 0 || !!n.image;
+}
+
+/** Only http(s) links are allowed, so a link can never run script. */
+export function cleanLink(raw: string): string | null {
+  let s = raw.trim();
+  if (!s) return null;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) s = "https://" + s;
+  try {
+    const u = new URL(s);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Normalises tags: trimmed, no leading #, lower-case, unique, non-empty. */
+export function cleanTags(tags: string[]): string[] {
+  const out: string[] = [];
+  for (const t of tags) {
+    const v = t.trim().replace(/^#+/, "").toLowerCase().slice(0, 40);
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
+/** Bounding box of ink strokes in their own coordinates (null if empty). */
+export function inkBounds(ink: InkStroke[]): { minX: number; minY: number; maxX: number; maxY: number } | null {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const s of ink) {
+    const pad = s.w / 2;
+    for (let i = 0; i + 1 < s.p.length; i += 2) {
+      minX = Math.min(minX, s.p[i] - pad);
+      maxX = Math.max(maxX, s.p[i] + pad);
+      minY = Math.min(minY, s.p[i + 1] - pad);
+      maxY = Math.max(maxY, s.p[i + 1] + pad);
+    }
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+}
+
+/** Smooth SVG path through a stroke's points (quadratic curves through midpoints). */
+export function strokePath(p: number[]): string {
+  const n = p.length / 2;
+  if (n === 0) return "";
+  const f = (v: number) => Math.round(v * 10) / 10;
+  if (n === 1) return `M${f(p[0])},${f(p[1])}l0.01,0`; // a dot
+  let d = `M${f(p[0])},${f(p[1])}`;
+  for (let i = 1; i < n - 1; i++) {
+    const x = p[i * 2], y = p[i * 2 + 1];
+    const mx = (x + p[i * 2 + 2]) / 2, my = (y + p[i * 2 + 3]) / 2;
+    d += `Q${f(x)},${f(y)} ${f(mx)},${f(my)}`;
+  }
+  return d + `L${f(p[(n - 1) * 2])},${f(p[(n - 1) * 2 + 1])}`;
+}
+
+/** Distance from point to segment, for the eraser. */
+export function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2)) : 0;
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+/** True if any part of the stroke passes within `r` of the point. */
+export function strokeHit(s: InkStroke, x: number, y: number, r: number): boolean {
+  const reach = r + s.w / 2;
+  if (s.p.length === 2) return Math.hypot(x - s.p[0], y - s.p[1]) <= reach;
+  for (let i = 0; i + 3 < s.p.length; i += 2) {
+    if (distToSegment(x, y, s.p[i], s.p[i + 1], s.p[i + 2], s.p[i + 3]) <= reach) return true;
+  }
+  return false;
 }
 
 export function findNode(c: MapContent, id: string): IdeaNode | undefined {
@@ -260,7 +386,7 @@ export function parseMap(raw: unknown): MindMap | null {
   if (typeof m.id !== "string" || !Array.isArray(m.nodes) || !Array.isArray(m.edges)) return null;
   const nodes: IdeaNode[] = m.nodes
     .filter((n) => n && typeof n.id === "string" && Number.isFinite(n.x) && Number.isFinite(n.y))
-    .map((n) => ({ id: n.id, x: n.x, y: n.y, text: typeof n.text === "string" ? n.text : "" }));
+    .map(parseNode);
   const ids = new Set(nodes.map((n) => n.id));
   const edges: Connection[] = m.edges
     .filter((e) => e && typeof e.id === "string" && ids.has(e.from) && ids.has(e.to))
@@ -289,5 +415,43 @@ export function parseMap(raw: unknown): MindMap | null {
     nodes,
     edges,
     viewport,
+    ...(typeof m.notebook === "string" && m.notebook.trim() ? { notebook: m.notebook.trim().slice(0, 60) } : {}),
+    ...(Array.isArray(m.tags) && cleanTags(m.tags.filter((t) => typeof t === "string")).length
+      ? { tags: cleanTags(m.tags.filter((t) => typeof t === "string")) }
+      : {}),
   };
+}
+
+const MAX_INK_POINTS = 200_000;
+
+function parseNode(n: IdeaNode): IdeaNode {
+  const out: IdeaNode = { id: n.id, x: n.x, y: n.y, text: typeof n.text === "string" ? n.text : "" };
+  if ((NODE_COLORS as readonly string[]).includes(n.color as string) && n.color !== "white") out.color = n.color;
+  if (typeof n.note === "string" && n.note.trim()) out.note = n.note;
+  if (typeof n.link === "string") {
+    const link = cleanLink(n.link);
+    if (link) out.link = link;
+  }
+  if (n.task === "todo" || n.task === "done") out.task = n.task;
+  const img = n.image;
+  if (
+    img && typeof img.src === "string" && /^data:image\/(png|jpeg|webp|gif);base64,/.test(img.src) &&
+    Number.isFinite(img.w) && Number.isFinite(img.h) && img.w > 0 && img.h > 0
+  ) {
+    out.image = { src: img.src, w: img.w, h: img.h };
+  }
+  if (typeof n.mapLink === "string" && n.mapLink) out.mapLink = n.mapLink;
+  if (Array.isArray(n.ink)) {
+    let budget = MAX_INK_POINTS;
+    const ink = n.ink
+      .filter((s) => s && Array.isArray(s.p) && s.p.length >= 2 && s.p.length % 2 === 0 && s.p.every(Number.isFinite))
+      .map((s) => ({
+        c: (INK_COLORS as readonly string[]).includes(s.c) ? s.c : "ink",
+        w: Number.isFinite(s.w) ? Math.min(30, Math.max(0.5, s.w)) : 3,
+        p: s.p,
+      }))
+      .filter((s) => (budget -= s.p.length) >= 0);
+    if (ink.length) out.ink = ink;
+  }
+  return out;
 }

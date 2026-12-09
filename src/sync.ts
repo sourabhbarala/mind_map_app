@@ -48,8 +48,10 @@ const SAFE_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
 /** The text stored remotely. Excludes the viewport, which is per device. */
 export function serializeForSync(map: MindMap): string {
-  const { version, id, title, createdAt, updatedAt, nodes, edges } = map;
-  return JSON.stringify({ version, id, title, createdAt, updatedAt, nodes, edges }, null, 2) + "\n";
+  // parseMap rebuilds every object with a fixed field order, so equal maps give equal text.
+  const { viewport, ...synced } = parseMap(map) ?? map;
+  void viewport;
+  return JSON.stringify(synced, null, 2) + "\n";
 }
 
 /** Fast 53-bit string hash (cyrb53). Used only to detect changes, not for security. */

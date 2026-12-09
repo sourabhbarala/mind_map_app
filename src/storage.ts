@@ -12,6 +12,8 @@ export interface MapSummary {
   title: string;
   updatedAt: number;
   nodeCount: number;
+  notebook?: string;
+  tags: string[];
 }
 
 export function listMaps(): MapSummary[] {
@@ -20,7 +22,9 @@ export function listMaps(): MapSummary[] {
     const key = localStorage.key(i);
     if (!key || !key.startsWith(PREFIX)) continue;
     const map = loadMap(key.slice(PREFIX.length));
-    if (map) out.push({ id: map.id, title: map.title, updatedAt: map.updatedAt, nodeCount: map.nodes.length });
+    if (map) {
+      out.push({ id: map.id, title: map.title, updatedAt: map.updatedAt, nodeCount: map.nodes.length, notebook: map.notebook, tags: map.tags ?? [] });
+    }
   }
   return out.sort((a, b) => b.updatedAt - a.updatedAt);
 }
