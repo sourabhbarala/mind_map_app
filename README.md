@@ -46,7 +46,39 @@ Windows may ask whether to allow Node.js on private networks: allow it.
 | Fit everything on screen | ⤢ or **Ctrl+0** |
 
 Maps save automatically in the browser on this device. Use ⤓ on the home screen to download a
-backup file, and **Import** to load one, which is also how you move a map between devices until sync arrives.
+backup file, and **Import** to load one.
+
+## Sync between devices (GitHub)
+
+Press **⟳ Sync** on the home screen and follow the steps in the dialog. In short:
+
+1. Create a **private** GitHub repository for your data, for example `mind-maps-data`.
+2. Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) with access to
+   **only that repository** and **Contents: Read and write**.
+3. Enter `your-name/mind-maps-data` and the token. Do the same on each device.
+
+Each map is stored as `maps/<id>.json` in that repository, so GitHub keeps a full history of every
+change. The app syncs when it opens, when you leave a map, after deleting, when you come back online,
+and whenever you press **⟳ Sync**.
+
+- **Edited on two devices before syncing?** The newer edit keeps the map; the older version is saved as
+  a separate map called "… (conflict copy)". Nothing is lost.
+- **Deleted on one device?** It's deleted everywhere, unless it was edited elsewhere in the meantime, in
+  which case it's kept.
+- Your zoom and scroll position is per device and isn't synced.
+- The app refuses public repositories. The token is stored only in the browser on that device.
+
+## Publishing the app (GitHub Pages)
+
+Hosting the app on GitHub Pages gives it an `https://` address, so the iPad can **Add to Home Screen**
+and use it offline, without your PC running.
+
+1. Create a **separate** GitHub repository for the app code, for example `mind-map-app`. On a free plan
+   GitHub Pages needs this repository to be **public**. It only contains code, never your maps.
+2. In that repository: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+3. Push this project to it (`git remote add origin …` then `git push -u origin main`).
+   `.github/workflows/pages.yml` then builds, tests and publishes automatically on every push.
+4. The app appears at `https://your-name.github.io/mind-map-app/`.
 
 **iPad tip:** Safari can clear website data that hasn't been used for a few weeks. Keep backups,
 or add the app to your Home Screen once it's hosted over https.
@@ -62,6 +94,9 @@ src/storage.ts    saving maps on the device
 src/editor.ts     the canvas editor: gestures, editing, drawing
 src/home.ts       the list of maps
 src/export.ts     PNG / PDF / Markdown export (render-image.ts, pdf.ts, outline.ts)
+src/sync.ts       two-way sync logic (conflicts, deletions), independent of GitHub
+src/github.ts     GitHub API client: maps as files in a repository
+src/sync-ui.ts    sync status and the setup dialog
 src/main.ts       start-up and switching between screens
 scripts/serve.mjs tiny development server (no dependencies)
 tests/            unit tests: `npm test`
@@ -71,5 +106,7 @@ tests/            unit tests: `npm test`
 
 - One dev dependency (`typescript`, exact version pinned in the lockfile) and no runtime dependencies.
 - `.npmrc` sets `ignore-scripts=true`, so packages can't run code when installed (the main route of recent npm attacks).
-- A strict Content-Security-Policy: the page can only load its own files and can't talk to other servers.
+- A strict Content-Security-Policy: the page can only load its own files and talk to `api.github.com` (for sync).
+- Sync uses a fine-grained token limited to one private repository; public repositories are refused.
+- The publishing workflow pins every GitHub Action to an exact commit and installs with `--ignore-scripts`.
 - The dev server serves only the `app/` folder and listens on this computer only, unless you pass `--lan`.

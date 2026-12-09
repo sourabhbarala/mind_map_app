@@ -16,9 +16,13 @@ testing each before moving on.
 - [x] Arrows (one-way, two-way, none, reverse) and line styles/colours
 - [x] Export: PNG image, PDF, Markdown outline
 
-## Version 3: next batch
-- [ ] Host on GitHub Pages (https, so the iPad can install it and use it offline)
-- [ ] GitHub sync: maps as JSON files in a private repo, offline-first, version history
+## Version 3: built (needs your GitHub setup to go live)
+- [x] GitHub sync: maps as JSON files in a private repo, offline-first, version history, conflict copies
+- [x] Automatic publishing to GitHub Pages (workflow ready; needs the repository created and pushed)
+
+## Version 3.5: next batch candidates
+- [ ] Search within a map (highlight + jump to matches)
+- [ ] Search across all maps from the home screen
 
 ## Version 4
 - [ ] Pen / finger handwriting and sketches (drawing tablet, Apple Pencil)

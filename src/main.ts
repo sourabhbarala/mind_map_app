@@ -3,6 +3,7 @@
 import { Editor } from "./editor.js";
 import { renderHome } from "./home.js";
 import { loadMap, requestPersistentStorage } from "./storage.js";
+import { runSync } from "./sync-ui.js";
 
 const root = document.getElementById("app")!;
 let editor: Editor | null = null;
@@ -27,6 +28,10 @@ function route(): void {
 }
 
 window.addEventListener("hashchange", route);
+// Back online: catch up, but only from the map list (never while a map is open in the editor).
+window.addEventListener("online", () => {
+  if (!editor) void runSync().then((r) => r && route());
+});
 route();
 requestPersistentStorage();
 
