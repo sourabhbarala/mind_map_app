@@ -13,12 +13,20 @@ import {
   findNode,
   fitViewport,
   LINE_COLOR_VALUES,
+  NODE_COLORS,
+  cleanLink,
+  createMap,
+  nodeHasContent,
   reverseEdge,
   screenToWorld,
   zoomAt,
   type ArrowMode,
   type Box,
   type Connection,
+  type IdeaImage,
+  type IdeaNode,
+  type InkStroke,
+  type NodeColor,
   type LineColor,
   type LineStyle,
   type MapContent,
@@ -27,7 +35,8 @@ import {
   type Viewport,
 } from "./model.js";
 import { History } from "./history.js";
-import { saveMap } from "./storage.js";
+import { listMaps, loadMap, saveMap } from "./storage.js";
+import { fileToIdeaImage } from "./image.js";
 import { exportMap, type ExportFormat } from "./export.js";
 import { dashFor } from "./render-image.js";
 import { searchMap, type Hit } from "./search.js";
@@ -63,7 +72,7 @@ interface EditState {
 type Gesture =
   | { type: "none" }
   | { type: "pan"; start: Point; v0: Viewport; moved: boolean }
-  | { type: "node"; id: string; start: Point; offset: Point; moved: boolean }
+  | { type: "node"; id: string; start: Point; offset: Point; moved: boolean; ctl?: string }
   | { type: "edge"; id: string; start: Point }
   | { type: "link"; from: string; start: Point }
   | { type: "pinch"; d0: number; m0: Point; v0: Viewport };
@@ -107,6 +116,15 @@ export class Editor {
   private saveTimer: number | undefined;
   private cleanups: Array<() => void> = [];
 
+  private nodeBar!: HTMLElement;
+  private notePanel!: HTMLElement;
+  private noteText!: HTMLTextAreaElement;
+  private noteFor: string | null = null;
+  private noteRecorded = false;
+  private imageInput!: HTMLInputElement;
+  private imageFor: string | null = null;
+  /** What each idea element currently shows, so unchanged ideas aren't redrawn. */
+  private decorated = new Map<string, { key: string; ink?: InkStroke[]; image?: IdeaImage }>();
   private searchBar!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private searchCount!: HTMLElement;
@@ -117,7 +135,7 @@ export class Editor {
     private root: HTMLElement,
     private map: MindMap,
     private onExit: () => void,
-    opts: EditorOptions = {},
+    private opts: EditorOptions = {},
   ) {
     this.build();
     this.render();
@@ -196,6 +214,27 @@ export class Editor {
           </div>
           <button class="tb-btn" data-action="edit-label">Label</button>
         </div>
+        <div class="node-bar" role="toolbar" aria-label="Idea options" hidden>
+          <div class="bar-group swatches" role="group" aria-label="Idea colour">
+            ${NODE_COLORS.map((c) => `<button class="swatch node-swatch node-swatch-${c}" data-node-color="${c}" title="${c}" aria-label="${c}"></button>`).join("")}
+          </div>
+          <div class="bar-group" role="group" aria-label="Add to idea">
+            <button class="tb-btn icon" data-action="node-task" title="To-do checkbox" aria-label="To-do checkbox">☑</button>
+            <button class="tb-btn icon" data-action="node-note" title="Note" aria-label="Note">📝</button>
+            <button class="tb-btn icon" data-action="node-link" title="Web link" aria-label="Web link">🔗</button>
+            <button class="tb-btn icon" data-action="node-image" title="Image" aria-label="Image">🖼</button>
+            <button class="tb-btn icon" data-action="node-maplink" title="Link to another map" aria-label="Link to another map">↗</button>
+          </div>
+          <button class="tb-btn" data-action="edit-node">Edit</button>
+        </div>
+        <aside class="note-panel" hidden>
+          <div class="note-head">
+            <b class="note-title"></b>
+            <button class="tb-btn icon" data-action="note-close" title="Close note" aria-label="Close note">✕</button>
+          </div>
+          <textarea class="note-text" placeholder="Write a longer note for this idea…"></textarea>
+        </aside>
+        <input type="file" class="image-input" accept="image/*" hidden>
         <aside class="help-panel" hidden>
           <h2>How to use</h2>
           <ul>
@@ -208,6 +247,8 @@ export class Editor {
             <li><b>Pan:</b> drag empty space. <b>Zoom:</b> mouse wheel or pinch.</li>
             <li><b>Style a line:</b> tap it to select it. A bar appears to set arrows, reverse direction, dashed/dotted, and colour.</li>
             <li><b>Share:</b> Export saves a PNG image, a PDF, or a Markdown outline of the map.</li>
+            <li><b>Idea extras:</b> select an idea for colours, a to-do checkbox, a 📝 note, a 🔗 web link, an 🖼 image, or ↗ a link to another map.</li>
+            <li><b>Search:</b> 🔍 or <kbd>Ctrl</kbd>+<kbd>F</kbd>; <kbd>Enter</kbd> jumps to the next match.</li>
             <li><b>Delete:</b> select, then <kbd>Del</kbd> or ⌫. <b>Undo:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd>.</li>
           </ul>
           <p class="help-note">Everything saves automatically on this device.</p>
@@ -227,6 +268,15 @@ export class Editor {
     this.redoBtn = q('[data-action="redo"]');
     this.deleteBtn = q('.toolbar [data-action="delete"]');
     this.edgeBar = q(".edge-bar");
+    this.nodeBar = q(".node-bar");
+    this.notePanel = q(".note-panel");
+    this.noteText = q(".note-text");
+    this.imageInput = q(".image-input");
+    this.on(this.noteText, "input", () => this.onNoteInput());
+    this.on(this.noteText, "keydown", (ev) => {
+      if ((ev as KeyboardEvent).key === "Escape") this.closeNote();
+    });
+    this.on(this.imageInput, "change", () => void this.onImagePicked());
     this.exportMenu = q(".export-menu");
     this.searchBar = q(".search-bar");
     this.searchInput = q(".search-input");
@@ -267,6 +317,15 @@ export class Editor {
       if (arrowBtn) return this.styleSelectedEdge((edge) => (edge.arrow = arrowBtn.dataset.edgeArrow as ArrowMode));
       const styleBtn = t.closest<HTMLElement>("[data-edge-style]");
       if (styleBtn) return this.styleSelectedEdge((edge) => (edge.style = styleBtn.dataset.edgeStyle as LineStyle));
+      const nodeColorBtn = t.closest<HTMLElement>("[data-node-color]");
+      if (nodeColorBtn) {
+        const c = nodeColorBtn.dataset.nodeColor as NodeColor;
+        return this.changeSelectedNode((n) => {
+          if ((n.color ?? "white") === c) return false;
+          if (c === "white") delete n.color;
+          else n.color = c;
+        });
+      }
       const colorBtn = t.closest<HTMLElement>("[data-edge-color]");
       if (colorBtn) return this.styleSelectedEdge((edge) => (edge.color = colorBtn.dataset.edgeColor as LineColor));
       const btn = t.closest<HTMLElement>("[data-action]");
@@ -343,6 +402,30 @@ export class Editor {
       case "fit":
         this.fit();
         break;
+      case "node-task":
+        this.changeSelectedNode((n) => {
+          if (n.task) delete n.task;
+          else n.task = "todo";
+        });
+        break;
+      case "node-note":
+        if (this.selection?.kind === "node") this.openNote(this.selection.id);
+        break;
+      case "note-close":
+        this.closeNote();
+        break;
+      case "node-link":
+        if (this.selection?.kind === "node") this.editLink(this.selection.id);
+        break;
+      case "node-image":
+        if (this.selection?.kind === "node") this.pickImage(this.selection.id);
+        break;
+      case "node-maplink":
+        if (this.selection?.kind === "node") this.openMapLinkDialog(this.selection.id);
+        break;
+      case "edit-node":
+        if (this.selection?.kind === "node") this.startEdit("node", this.selection.id, false);
+        break;
       case "reverse":
         this.styleSelectedEdge((edge) => reverseEdge(edge));
         break;
@@ -403,6 +486,231 @@ export class Editor {
       console.error(err);
       alert("Sorry, the export failed. If the map is very large, try the Markdown outline.");
     }
+  }
+
+  // ---------------------------------------------------------------- idea extras
+
+  /** Applies a change to one idea as one undoable step. Return false from `change` for "no change". */
+  private changeNode(id: string, change: (n: IdeaNode) => void | false): void {
+    this.commitEdit();
+    const node = findNode(this.content, id);
+    if (!node) return;
+    this.history.record(this.content);
+    if (change(node) === false) {
+      this.history.dropLast();
+      return;
+    }
+    if (!nodeHasContent(node)) deleteNode(this.content, id); // e.g. removed the only image
+    this.render();
+    this.markDirty(true);
+  }
+
+  private changeSelectedNode(change: (n: IdeaNode) => void | false): void {
+    if (this.selection?.kind === "node") this.changeNode(this.selection.id, change);
+  }
+
+  /** Taps on the small controls inside an idea. */
+  private nodeControl(id: string, ctl: string): void {
+    const node = findNode(this.content, id);
+    if (!node) return;
+    if (ctl === "check") {
+      this.changeNode(id, (n) => {
+        n.task = n.task === "done" ? "todo" : "done";
+      });
+    } else if (ctl === "note") {
+      this.selection = { kind: "node", id };
+      this.openNote(id);
+    } else if (ctl === "link" && node.link) {
+      window.open(node.link, "_blank", "noopener,noreferrer");
+    } else if (ctl === "maplink" && node.mapLink) {
+      if (!loadMap(node.mapLink)) {
+        alert("The linked map no longer exists. Select the idea and press ↗ to link another map.");
+        return;
+      }
+      this.commitEdit();
+      this.flushSave();
+      this.opts.onOpenMap?.(node.mapLink);
+    }
+  }
+
+  private decorateNode(el: HTMLDivElement, node: IdeaNode): void {
+    const linkedTitle = node.mapLink ? (loadMap(node.mapLink)?.title ?? null) : undefined;
+    const key = [node.color, node.task, node.note ? node.note.slice(0, 80) : "", node.link, node.mapLink, linkedTitle].join("|");
+    const prev = this.decorated.get(node.id);
+    if (prev && prev.key === key && prev.ink === node.ink && prev.image === node.image) return;
+    this.decorated.set(node.id, { key, ink: node.ink, image: node.image });
+
+    if (node.color) el.style.setProperty("--node-bg", `var(--node-${node.color})`);
+    else el.style.removeProperty("--node-bg");
+
+    const img = el.querySelector<HTMLImageElement>(".node-image")!;
+    if (node.image) {
+      if (img.getAttribute("src") !== node.image.src) img.src = node.image.src;
+      const w = Math.min(220, node.image.w);
+      img.width = w;
+      img.height = Math.round((node.image.h * w) / node.image.w);
+      img.hidden = false;
+    } else {
+      img.hidden = true;
+      img.removeAttribute("src");
+    }
+
+    this.renderInk(el, node);
+
+    const check = el.querySelector<HTMLElement>(".node-check")!;
+    check.hidden = !node.task;
+    check.setAttribute("aria-checked", String(node.task === "done"));
+    el.classList.toggle("done", node.task === "done");
+
+    const badges = el.querySelector<HTMLElement>(".node-badges")!;
+    badges.replaceChildren();
+    const badge = (ctl: string, icon: string, title: string, extra = "") => {
+      const b = document.createElement("span");
+      b.className = `badge ${extra}`;
+      b.dataset.ctl = ctl;
+      b.textContent = icon;
+      b.title = title;
+      badges.append(b);
+    };
+    if (node.note) badge("note", "📝", node.note.slice(0, 200));
+    if (node.link) badge("link", "🔗", node.link);
+    if (node.mapLink) badge("maplink", linkedTitle ? `↗ ${linkedTitle}` : "↗ missing map", linkedTitle ? `Open “${linkedTitle}”` : "Linked map not found", linkedTitle ? "maplink" : "maplink missing");
+    badges.hidden = !badges.childElementCount;
+  }
+
+  /** Ink is drawn in batch B; until then nothing is shown. */
+  private renderInk(el: HTMLDivElement, node: IdeaNode): void {
+    const svg = el.querySelector<SVGSVGElement>(".node-ink")!;
+    svg.toggleAttribute("hidden", !node.ink?.length);
+  }
+
+  private openNote(id: string): void {
+    const node = findNode(this.content, id);
+    if (!node) return;
+    this.commitEdit();
+    this.noteFor = id;
+    this.noteRecorded = false;
+    this.noteText.value = node.note ?? "";
+    (this.notePanel.querySelector(".note-title") as HTMLElement).textContent = node.text.trim() || "Note";
+    this.notePanel.hidden = false;
+    this.noteText.focus();
+  }
+
+  private onNoteInput(): void {
+    const node = this.noteFor ? findNode(this.content, this.noteFor) : undefined;
+    if (!node) return this.closeNote();
+    if (!this.noteRecorded) {
+      this.history.record(this.content); // one undo step per note-editing session
+      this.noteRecorded = true;
+    }
+    if (this.noteText.value.trim()) node.note = this.noteText.value;
+    else delete node.note;
+    this.render();
+    this.markDirty(true);
+  }
+
+  private closeNote(): void {
+    if (this.notePanel.hidden) return;
+    this.notePanel.hidden = true;
+    this.noteFor = null;
+    this.noteText.blur();
+  }
+
+  private editLink(id: string): void {
+    const node = findNode(this.content, id);
+    if (!node) return;
+    const raw = prompt("Web link for this idea (leave empty to remove):", node.link ?? "https://");
+    if (raw === null) return;
+    if (!raw.trim() || raw.trim() === "https://") {
+      this.changeNode(id, (n) => (n.link ? void delete n.link : false));
+      return;
+    }
+    const link = cleanLink(raw);
+    if (!link) {
+      alert("That doesn't look like a web address. Try something like https://example.com");
+      return;
+    }
+    this.changeNode(id, (n) => (n.link === link ? false : void (n.link = link)));
+  }
+
+  private pickImage(id: string): void {
+    const node = findNode(this.content, id);
+    if (!node) return;
+    if (node.image) {
+      if (confirm("Remove the image from this idea?")) this.changeNode(id, (n) => void delete n.image);
+      return;
+    }
+    this.imageFor = id;
+    this.imageInput.click();
+  }
+
+  private async onImagePicked(): Promise<void> {
+    const file = this.imageInput.files?.[0];
+    this.imageInput.value = "";
+    const id = this.imageFor;
+    this.imageFor = null;
+    if (!file || !id) return;
+    try {
+      const image = await fileToIdeaImage(file);
+      this.changeNode(id, (n) => void (n.image = image));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "That image couldn't be added.");
+    }
+  }
+
+  private openMapLinkDialog(id: string): void {
+    const node = findNode(this.content, id);
+    if (!node) return;
+    this.commitEdit();
+    const others = listMaps().filter((m) => m.id !== this.map.id);
+    const dialog = document.createElement("dialog");
+    dialog.className = "sync-dialog maplink-dialog";
+    dialog.innerHTML = `
+      <h2>Link this idea to a map</h2>
+      <p class="dialog-note">Tapping ↗ on the idea will open the map.</p>
+      <div class="maplink-list"></div>
+      <div class="dialog-actions">
+        <button type="button" class="tb-btn danger" data-ml="remove" ${node.mapLink ? "" : "hidden"}>Remove link</button>
+        <span class="spacer"></span>
+        <button type="button" class="tb-btn" data-ml="cancel">Cancel</button>
+      </div>`;
+    const list = dialog.querySelector(".maplink-list")!;
+    const add = (label: string, value: string, current = false) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "menu-item" + (current ? " current" : "");
+      b.dataset.ml = value;
+      b.textContent = label;
+      list.append(b);
+    };
+    const newTitle = node.text.trim().split("\n")[0].slice(0, 80) || "New map";
+    add(`＋ New map: “${newTitle}”`, "new");
+    for (const m of others) add(m.title + (m.id === node.mapLink ? "  ✓" : ""), "map:" + m.id, m.id === node.mapLink);
+    document.body.appendChild(dialog);
+    const close = () => {
+      dialog.close();
+      dialog.remove();
+    };
+    dialog.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      close();
+    });
+    dialog.addEventListener("click", (e) => {
+      const v = (e.target as Element).closest<HTMLElement>("[data-ml]")?.dataset.ml;
+      if (!v) return;
+      close();
+      if (v === "remove") this.changeNode(id, (n) => void delete n.mapLink);
+      else if (v === "new") {
+        const m = createMap(newTitle);
+        if (this.map.notebook) m.notebook = this.map.notebook;
+        saveMap(m);
+        this.changeNode(id, (n) => void (n.mapLink = m.id));
+      } else if (v.startsWith("map:")) {
+        const target = v.slice(4);
+        this.changeNode(id, (n) => (n.mapLink === target ? false : void (n.mapLink = target)));
+      }
+    });
+    dialog.showModal();
   }
 
   // ---------------------------------------------------------------- search
@@ -489,6 +797,7 @@ export class Editor {
   }
 
   private afterContentRestore(): void {
+    this.closeNote();
     const s = this.selection;
     if (s && !(s.kind === "node" ? findNode(this.content, s.id) : findEdge(this.content, s.id))) {
       this.selection = null;
@@ -653,7 +962,7 @@ export class Editor {
     if (ed.kind === "node") {
       const node = findNode(this.content, ed.id);
       if (node) {
-        if (text === "") {
+        if (text === "" && !nodeHasContent({ ...node, text: "" })) {
           // An empty idea is removed. If it was just created, it's as if it never existed.
           deleteNode(this.content, ed.id);
           if (ed.isNew) this.history.dropLast();
@@ -725,7 +1034,8 @@ export class Editor {
       const node = findNode(this.content, nodeEl.dataset.id!);
       if (!node) return;
       const w = screenToWorld(this.map.viewport, p);
-      this.gesture = { type: "node", id: node.id, start: p, offset: { x: w.x - node.x, y: w.y - node.y }, moved: false };
+      const ctl = target.closest<HTMLElement>("[data-ctl]")?.dataset.ctl;
+      this.gesture = { type: "node", id: node.id, start: p, offset: { x: w.x - node.x, y: w.y - node.y }, moved: false, ctl };
     } else if (!middle && edgeEl) {
       this.gesture = { type: "edge", id: edgeEl.getAttribute("data-edge")!, start: p };
     } else {
@@ -821,6 +1131,7 @@ export class Editor {
       case "node":
         this.nodeEls.get(g.id)?.classList.remove("dragging");
         if (g.moved) this.markDirty(true);
+        else if (g.ctl) this.nodeControl(g.id, g.ctl);
         else
           this.tap(
             "node:" + g.id,
@@ -1035,13 +1346,18 @@ export class Editor {
         el = document.createElement("div");
         el.className = "node";
         el.dataset.id = node.id;
-        el.innerHTML = `<div class="node-text"></div><div class="handle" title="Drag to connect"></div>`;
+        el.innerHTML =
+          `<img class="node-image" alt="" draggable="false" hidden><svg class="node-ink" hidden></svg>` +
+          `<div class="node-body"><span class="node-check" data-ctl="check" role="checkbox" aria-label="Done" hidden></span>` +
+          `<div class="node-text"></div></div><div class="node-badges"></div><div class="handle" title="Drag to connect"></div>`;
         this.nodeLayer.appendChild(el);
         this.nodeEls.set(node.id, el);
       }
       el.style.left = `${node.x}px`;
       el.style.top = `${node.y}px`;
-      const textEl = el.firstElementChild as HTMLElement;
+      this.decorateNode(el, node);
+      el.classList.toggle("no-text", node.text.trim() === "");
+      const textEl = el.querySelector(".node-text") as HTMLElement;
       if (!(ed?.kind === "node" && ed.id === node.id) && textEl.textContent !== node.text) {
         textEl.textContent = node.text;
       }
@@ -1054,6 +1370,7 @@ export class Editor {
         el.remove();
         this.nodeEls.delete(id);
         this.sizes.delete(id);
+        this.decorated.delete(id);
       }
     }
     for (const [id, el] of this.nodeEls) {
@@ -1126,6 +1443,22 @@ export class Editor {
     this.deleteBtn.disabled = !sel;
     const selEdge = sel?.kind === "edge" ? findEdge(this.content, sel.id) : undefined;
     this.edgeBar.hidden = !selEdge;
+    const selNode = sel?.kind === "node" && !ed ? findNode(this.content, sel.id) : undefined;
+    this.nodeBar.hidden = !selNode;
+    if (selNode) {
+      for (const b of this.nodeBar.querySelectorAll<HTMLElement>("[data-node-color]"))
+        b.setAttribute("aria-pressed", String(b.dataset.nodeColor === (selNode.color ?? "white")));
+      const pressed: Record<string, boolean> = {
+        "node-task": !!selNode.task,
+        "node-note": !!selNode.note,
+        "node-link": !!selNode.link,
+        "node-image": !!selNode.image,
+        "node-maplink": !!selNode.mapLink,
+      };
+      for (const [action, on] of Object.entries(pressed))
+        this.nodeBar.querySelector(`[data-action="${action}"]`)!.setAttribute("aria-pressed", String(on));
+    }
+    if (this.noteFor && !findNode(this.content, this.noteFor)) this.closeNote();
     if (selEdge) {
       for (const b of this.edgeBar.querySelectorAll<HTMLElement>("[data-edge-arrow]"))
         b.setAttribute("aria-pressed", String(b.dataset.edgeArrow === selEdge.arrow));
