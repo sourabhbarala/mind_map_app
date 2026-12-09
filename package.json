@@ -1,0 +1,18 @@
+{
+  "name": "mind-map-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A fast, notebook-like mind map app. Web first; native wrappers later.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc --watch",
+    "serve": "node scripts/serve.mjs",
+    "dev": "tsc && node scripts/serve.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test tests/"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

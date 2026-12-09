@@ -1,0 +1,1046 @@
+// The mind-map editor: infinite canvas, ideas, labelled connections, gestures, undo, autosave.
+// One set of Pointer Events handles mouse, touch, and pen identically.
+
+import {
+  addEdge,
+  addNode,
+  boxExitPoint,
+  clampZoom,
+  deleteEdge,
+  deleteNode,
+  edgeGeometry,
+  findEdge,
+  findNode,
+  fitViewport,
+  LINE_COLOR_VALUES,
+  reverseEdge,
+  screenToWorld,
+  zoomAt,
+  type ArrowMode,
+  type Box,
+  type Connection,
+  type LineColor,
+  type LineStyle,
+  type MapContent,
+  type MindMap,
+  type Point,
+  type Viewport,
+} from "./model.js";
+import { History } from "./history.js";
+import { saveMap } from "./storage.js";
+import { exportMap, type ExportFormat } from "./export.js";
+import { dashFor } from "./render-image.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+/** Screen pixels a pointer must move before a press becomes a drag. */
+const DRAG_THRESHOLD = 5;
+const DOUBLE_TAP_MS = 350;
+const DOUBLE_TAP_DIST = 30;
+const SAVE_DELAY_MS = 400;
+const GRID = 24;
+
+type Selection = { kind: "node" | "edge"; id: string } | null;
+
+interface EditState {
+  kind: "node" | "edge";
+  id: string;
+  el: HTMLElement;
+  /** True when the item was just created for this edit (its creation is already in history). */
+  isNew: boolean;
+  original: string;
+  /** Removes the listeners added for this edit. */
+  detach: () => void;
+}
+
+type Gesture =
+  | { type: "none" }
+  | { type: "pan"; start: Point; v0: Viewport; moved: boolean }
+  | { type: "node"; id: string; start: Point; offset: Point; moved: boolean }
+  | { type: "edge"; id: string; start: Point }
+  | { type: "link"; from: string; start: Point }
+  | { type: "pinch"; d0: number; m0: Point; v0: Viewport };
+
+interface EdgeEls {
+  g: SVGGElement;
+  hit: SVGLineElement;
+  line: SVGLineElement;
+  arrows: SVGPathElement;
+  label: HTMLDivElement;
+}
+
+export class Editor {
+  private canvas!: HTMLDivElement;
+  private world!: HTMLDivElement;
+  private edgeLayer!: SVGGElement;
+  private labelLayer!: HTMLDivElement;
+  private nodeLayer!: HTMLDivElement;
+  private tempLine!: SVGLineElement;
+  private titleInput!: HTMLInputElement;
+  private undoBtn!: HTMLButtonElement;
+  private redoBtn!: HTMLButtonElement;
+  private deleteBtn!: HTMLButtonElement;
+  private edgeBar!: HTMLElement;
+  private exportMenu!: HTMLElement;
+  private hint!: HTMLElement;
+  private help!: HTMLElement;
+  private status!: HTMLElement;
+
+  private nodeEls = new Map<string, HTMLDivElement>();
+  private edgeEls = new Map<string, EdgeEls>();
+  private sizes = new Map<string, { w: number; h: number }>();
+
+  private history = new History();
+  private selection: Selection = null;
+  private editing: EditState | null = null;
+  private gesture: Gesture = { type: "none" };
+  private pointers = new Map<number, Point>();
+  private lastTap: { time: number; p: Point; key: string } | null = null;
+  private linkTarget: HTMLElement | null = null;
+  private saveTimer: number | undefined;
+  private cleanups: Array<() => void> = [];
+
+  constructor(
+    private root: HTMLElement,
+    private map: MindMap,
+    private onExit: () => void,
+  ) {
+    this.build();
+    this.render();
+    if (map.nodes.length > 0 && map.viewport.x === 0 && map.viewport.y === 0 && map.viewport.zoom === 1) {
+      this.fit();
+    } else if (map.nodes.length === 0) {
+      // Put the world origin in the middle of the screen for a fresh map.
+      const r = this.canvas.getBoundingClientRect();
+      this.map.viewport = { x: r.width / 2, y: r.height / 2, zoom: 1 };
+      this.applyViewport();
+    }
+  }
+
+  // ---------------------------------------------------------------- setup
+
+  private build(): void {
+    this.root.innerHTML = `
+      <div class="editor">
+        <header class="toolbar">
+          <button class="tb-btn back" data-action="back" title="Back to all maps">‹ Maps</button>
+          <input class="title-input" aria-label="Map title" maxlength="120" spellcheck="false">
+          <span class="save-status" aria-live="polite"></span>
+          <div class="tb-group">
+            <button class="tb-btn" data-action="add" title="Add an idea (or double-click the canvas)">＋ Idea</button>
+            <button class="tb-btn icon" data-action="undo" title="Undo (Ctrl+Z)" aria-label="Undo">↶</button>
+            <button class="tb-btn icon" data-action="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
+            <button class="tb-btn icon" data-action="delete" title="Delete selected (Del)" aria-label="Delete">⌫</button>
+            <button class="tb-btn icon" data-action="fit" title="Fit map to screen" aria-label="Fit to screen">⤢</button>
+            <button class="tb-btn" data-action="export-menu" title="Export as image, PDF or outline" aria-haspopup="menu">Export</button>
+            <button class="tb-btn icon" data-action="help" title="How to use" aria-label="Help">?</button>
+          </div>
+          <div class="export-menu" role="menu" hidden>
+            <button class="menu-item" role="menuitem" data-export="png"><b>PNG image</b><span>Picture of the whole map</span></button>
+            <button class="menu-item" role="menuitem" data-export="pdf"><b>PDF</b><span>One page, ready to print or send</span></button>
+            <button class="menu-item" role="menuitem" data-export="md"><b>Markdown outline</b><span>The ideas as an indented text list</span></button>
+          </div>
+        </header>
+        <div class="canvas">
+          <div class="world">
+            <svg class="edges" width="1" height="1"><g class="edge-layer"></g><line class="temp-link" visibility="hidden"></line></svg>
+            <div class="label-layer"></div>
+            <div class="node-layer"></div>
+          </div>
+          <div class="empty-hint">Double-click or double-tap anywhere to add your first idea</div>
+        </div>
+        <div class="edge-bar" role="toolbar" aria-label="Connection style" hidden>
+          <div class="bar-group" role="group" aria-label="Arrows">
+            <button class="tb-btn icon" data-edge-arrow="none" title="No arrow" aria-label="No arrow">—</button>
+            <button class="tb-btn icon" data-edge-arrow="forward" title="Arrow" aria-label="Arrow">→</button>
+            <button class="tb-btn icon" data-edge-arrow="both" title="Arrows both ways" aria-label="Arrows both ways">↔</button>
+            <button class="tb-btn icon" data-action="reverse" title="Reverse direction" aria-label="Reverse direction">⇄</button>
+          </div>
+          <div class="bar-group" role="group" aria-label="Line style">
+            <button class="tb-btn icon" data-edge-style="solid" title="Solid line" aria-label="Solid line"><svg width="22" height="10" aria-hidden="true"><line x1="2" y1="5" x2="20" y2="5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+            <button class="tb-btn icon" data-edge-style="dashed" title="Dashed line" aria-label="Dashed line"><svg width="22" height="10" aria-hidden="true"><line x1="2" y1="5" x2="20" y2="5" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4"/></svg></button>
+            <button class="tb-btn icon" data-edge-style="dotted" title="Dotted line" aria-label="Dotted line"><svg width="22" height="10" aria-hidden="true"><line x1="3" y1="5" x2="20" y2="5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0.1 4.5"/></svg></button>
+          </div>
+          <div class="bar-group swatches" role="group" aria-label="Colour">
+            ${(Object.keys(LINE_COLOR_VALUES) as LineColor[])
+              .map((c) => `<button class="swatch swatch-${c}" data-edge-color="${c}" title="${c}" aria-label="${c}"></button>`)
+              .join("")}
+          </div>
+          <button class="tb-btn" data-action="edit-label">Label</button>
+        </div>
+        <aside class="help-panel" hidden>
+          <h2>How to use</h2>
+          <ul>
+            <li><b>Add an idea:</b> double-click / double-tap empty space, or press ＋ Idea.</li>
+            <li><b>Edit:</b> double-click / double-tap an idea or a line label. <kbd>Enter</kbd> finishes, <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a new line.</li>
+            <li><b>Move:</b> drag an idea.</li>
+            <li><b>Connect:</b> drag the small dot on an idea's right side onto another idea, then type how they relate. Drop it on empty space to create a new connected idea.</li>
+            <li><b>Label a line:</b> double-click / double-tap the line.</li>
+            <li><b>Quick branch:</b> with an idea selected (or while typing in one) press <kbd>Tab</kbd> to add a connected idea.</li>
+            <li><b>Pan:</b> drag empty space. <b>Zoom:</b> mouse wheel or pinch.</li>
+            <li><b>Style a line:</b> tap it to select it. A bar appears to set arrows, reverse direction, dashed/dotted, and colour.</li>
+            <li><b>Share:</b> Export saves a PNG image, a PDF, or a Markdown outline of the map.</li>
+            <li><b>Delete:</b> select, then <kbd>Del</kbd> or ⌫. <b>Undo:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd>.</li>
+          </ul>
+          <p class="help-note">Everything saves automatically on this device.</p>
+          <button class="tb-btn" data-action="help">Got it</button>
+        </aside>
+      </div>`;
+
+    const q = <T extends Element>(sel: string) => this.root.querySelector(sel) as T;
+    this.canvas = q(".canvas");
+    this.world = q(".world");
+    this.edgeLayer = q(".edge-layer");
+    this.labelLayer = q(".label-layer");
+    this.nodeLayer = q(".node-layer");
+    this.tempLine = q(".temp-link");
+    this.titleInput = q(".title-input");
+    this.undoBtn = q('[data-action="undo"]');
+    this.redoBtn = q('[data-action="redo"]');
+    this.deleteBtn = q('.toolbar [data-action="delete"]');
+    this.edgeBar = q(".edge-bar");
+    this.exportMenu = q(".export-menu");
+    this.hint = q(".empty-hint");
+    this.help = q(".help-panel");
+    this.status = q(".save-status");
+
+    this.titleInput.value = this.map.title;
+    this.on(this.titleInput, "input", () => {
+      this.map.title = this.titleInput.value.trim() || "Untitled map";
+      this.markDirty(true);
+    });
+    this.on(this.titleInput, "keydown", (e) => {
+      if ((e as KeyboardEvent).key === "Enter") this.titleInput.blur();
+    });
+
+    this.on(this.root, "click", (e) => {
+      const t = e.target as Element;
+      const exportBtn = t.closest<HTMLElement>("[data-export]");
+      if (exportBtn) {
+        this.exportMenu.hidden = true;
+        void this.doExport(exportBtn.dataset.export as ExportFormat);
+        return;
+      }
+      const arrowBtn = t.closest<HTMLElement>("[data-edge-arrow]");
+      if (arrowBtn) return this.styleSelectedEdge((edge) => (edge.arrow = arrowBtn.dataset.edgeArrow as ArrowMode));
+      const styleBtn = t.closest<HTMLElement>("[data-edge-style]");
+      if (styleBtn) return this.styleSelectedEdge((edge) => (edge.style = styleBtn.dataset.edgeStyle as LineStyle));
+      const colorBtn = t.closest<HTMLElement>("[data-edge-color]");
+      if (colorBtn) return this.styleSelectedEdge((edge) => (edge.color = colorBtn.dataset.edgeColor as LineColor));
+      const btn = t.closest<HTMLElement>("[data-action]");
+      if (btn) this.action(btn.dataset.action!);
+    });
+
+    this.on(this.canvas, "pointerdown", (e) => this.onPointerDown(e as PointerEvent));
+    this.on(this.canvas, "pointermove", (e) => this.onPointerMove(e as PointerEvent));
+    this.on(this.canvas, "pointerup", (e) => this.onPointerUp(e as PointerEvent, false));
+    this.on(this.canvas, "pointercancel", (e) => this.onPointerUp(e as PointerEvent, true));
+    // If the browser takes the pointer away without a pointerup, treat it as cancelled.
+    this.on(this.canvas, "lostpointercapture", (e) => this.onPointerUp(e as PointerEvent, true));
+    this.on(this.canvas, "wheel", (e) => this.onWheel(e as WheelEvent), { passive: false });
+    this.on(this.canvas, "contextmenu", (e) => e.preventDefault());
+    this.on(window, "keydown", (e) => this.onKeyDown(e as KeyboardEvent));
+    this.on(window, "resize", () => this.render());
+    this.on(document, "visibilitychange", () => {
+      if (document.visibilityState === "hidden") this.flushSave();
+    });
+    this.on(window, "pagehide", () => this.flushSave());
+  }
+
+  private on(
+    target: EventTarget,
+    type: string,
+    handler: (e: Event) => void,
+    opts?: AddEventListenerOptions,
+  ): void {
+    target.addEventListener(type, handler, opts);
+    this.cleanups.push(() => target.removeEventListener(type, handler, opts));
+  }
+
+  destroy(): void {
+    this.commitEdit();
+    this.flushSave();
+    for (const c of this.cleanups) c();
+    this.cleanups = [];
+    this.root.innerHTML = "";
+  }
+
+  private get content(): MapContent {
+    return { nodes: this.map.nodes, edges: this.map.edges };
+  }
+
+  private set content(c: MapContent) {
+    this.map.nodes = c.nodes;
+    this.map.edges = c.edges;
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  private action(name: string): void {
+    switch (name) {
+      case "back":
+        this.commitEdit();
+        this.flushSave();
+        this.onExit();
+        break;
+      case "add":
+        this.commitEdit();
+        if (this.selection?.kind === "node") this.addConnectedIdea(this.selection.id);
+        else this.addIdeaAtScreenCentre();
+        break;
+      case "undo":
+        this.undo();
+        break;
+      case "redo":
+        this.redo();
+        break;
+      case "delete":
+        this.commitEdit();
+        this.deleteSelection();
+        break;
+      case "fit":
+        this.fit();
+        break;
+      case "reverse":
+        this.styleSelectedEdge((edge) => reverseEdge(edge));
+        break;
+      case "edit-label":
+        if (this.selection?.kind === "edge") this.startEdit("edge", this.selection.id, false);
+        break;
+      case "export-menu":
+        this.commitEdit();
+        this.exportMenu.hidden = !this.exportMenu.hidden;
+        break;
+      case "help":
+        this.help.hidden = !this.help.hidden;
+        break;
+    }
+  }
+
+  /** Applies a style change to the selected connection, as one undoable step. */
+  private styleSelectedEdge(change: (edge: Connection) => void): void {
+    if (this.selection?.kind !== "edge") return;
+    const id = this.selection.id;
+    this.commitEdit();
+    const edge = findEdge(this.content, id);
+    if (!edge) return;
+    const before = JSON.stringify(edge);
+    this.history.record(this.content);
+    change(edge);
+    if (JSON.stringify(edge) === before) {
+      this.history.dropLast(); // clicking the option that's already active changes nothing
+      return;
+    }
+    this.selection = { kind: "edge", id };
+    this.render();
+    this.markDirty(true);
+  }
+
+  private async doExport(format: ExportFormat): Promise<void> {
+    this.commitEdit();
+    if (this.map.nodes.length === 0) {
+      alert("This map is empty. Add some ideas first.");
+      return;
+    }
+    try {
+      await exportMap(this.map, format, (id) => this.sizes.get(id));
+    } catch (err) {
+      console.error(err);
+      alert("Sorry, the export failed. If the map is very large, try the Markdown outline.");
+    }
+  }
+
+  private undo(): void {
+    this.commitEdit();
+    const prev = this.history.undo(this.content);
+    if (!prev) return;
+    this.content = prev;
+    this.afterContentRestore();
+  }
+
+  private redo(): void {
+    this.commitEdit();
+    const next = this.history.redo(this.content);
+    if (!next) return;
+    this.content = next;
+    this.afterContentRestore();
+  }
+
+  private afterContentRestore(): void {
+    const s = this.selection;
+    if (s && !(s.kind === "node" ? findNode(this.content, s.id) : findEdge(this.content, s.id))) {
+      this.selection = null;
+    }
+    this.render();
+    this.markDirty(true);
+  }
+
+  private deleteSelection(): void {
+    const s = this.selection;
+    if (!s) return;
+    this.history.record(this.content);
+    if (s.kind === "node") deleteNode(this.content, s.id);
+    else deleteEdge(this.content, s.id);
+    this.selection = null;
+    this.render();
+    this.markDirty(true);
+  }
+
+  private createIdeaAt(world: Point): void {
+    this.history.record(this.content);
+    const node = addNode(this.content, world.x, world.y);
+    this.selection = { kind: "node", id: node.id };
+    this.render();
+    this.startEdit("node", node.id, true);
+  }
+
+  private addIdeaAtScreenCentre(): void {
+    const r = this.canvas.getBoundingClientRect();
+    let p = screenToWorld(this.map.viewport, { x: r.width / 2, y: r.height / 2 });
+    // Nudge down until we find free space, so repeated presses don't stack ideas.
+    for (let i = 0; i < 20 && this.overlapsAny({ x: p.x, y: p.y, w: 160, h: 50 }); i++) {
+      p = { x: p.x, y: p.y + 60 };
+    }
+    this.createIdeaAt(p);
+  }
+
+  /** Adds a new idea connected to `parentId`, placed to its right in free space, and edits it. */
+  private addConnectedIdea(parentId: string): void {
+    const parent = findNode(this.content, parentId);
+    if (!parent) return;
+    const size = this.sizes.get(parentId) ?? { w: 120, h: 40 };
+    const x = parent.x + size.w / 2 + 160;
+    let y = parent.y;
+    for (let k = 0; k < 40; k++) {
+      const offset = Math.ceil(k / 2) * 70 * (k % 2 === 1 ? 1 : -1);
+      const candidate = parent.y + offset;
+      if (!this.overlapsAny({ x, y: candidate, w: 160, h: 50 })) {
+        y = candidate;
+        break;
+      }
+    }
+    this.history.record(this.content);
+    const node = addNode(this.content, x, y);
+    addEdge(this.content, parentId, node.id);
+    this.selection = { kind: "node", id: node.id };
+    this.render();
+    this.ensureVisible({ x, y });
+    this.startEdit("node", node.id, true);
+  }
+
+  private overlapsAny(b: Box): boolean {
+    return this.map.nodes.some((n) => {
+      const s = this.sizes.get(n.id) ?? { w: 120, h: 40 };
+      return Math.abs(n.x - b.x) < (s.w + b.w) / 2 && Math.abs(n.y - b.y) < (s.h + b.h) / 2;
+    });
+  }
+
+  private fit(): void {
+    const r = this.canvas.getBoundingClientRect();
+    this.map.viewport = fitViewport(this.boxes(), r.width, r.height);
+    this.applyViewport();
+    this.markDirty(false);
+  }
+
+  private boxes(): Box[] {
+    return this.map.nodes.map((n) => {
+      const s = this.sizes.get(n.id) ?? { w: 120, h: 40 };
+      return { x: n.x, y: n.y, w: s.w, h: s.h };
+    });
+  }
+
+  /** Pans so that a world point is comfortably on screen. */
+  private ensureVisible(world: Point): void {
+    const r = this.canvas.getBoundingClientRect();
+    const v = this.map.viewport;
+    const sx = world.x * v.zoom + v.x;
+    const sy = world.y * v.zoom + v.y;
+    const m = 120;
+    let dx = 0, dy = 0;
+    if (sx < m) dx = m - sx;
+    else if (sx > r.width - m) dx = r.width - m - sx;
+    if (sy < m) dy = m - sy;
+    else if (sy > r.height - m) dy = r.height - m - sy;
+    if (dx || dy) {
+      this.map.viewport = { ...v, x: v.x + dx, y: v.y + dy };
+      this.applyViewport();
+      this.markDirty(false);
+    }
+  }
+
+  // ---------------------------------------------------------------- text editing
+
+  private startEdit(kind: "node" | "edge", id: string, isNew: boolean): void {
+    this.commitEdit();
+    let el: HTMLElement | undefined;
+    let original = "";
+    if (kind === "node") {
+      const node = findNode(this.content, id);
+      el = this.nodeEls.get(id)?.querySelector<HTMLElement>(".node-text") ?? undefined;
+      if (!node || !el) return;
+      original = node.text;
+      this.nodeEls.get(id)!.classList.add("editing");
+    } else {
+      const edge = findEdge(this.content, id);
+      el = this.edgeEls.get(id)?.label;
+      if (!edge || !el) return;
+      original = edge.label;
+    }
+    if (!isNew) this.history.record(this.content);
+    this.selection = { kind, id };
+    el.textContent = original;
+    el.contentEditable = "plaintext-only";
+    if (el.contentEditable !== "plaintext-only") el.contentEditable = "true";
+    el.classList.add("editing");
+    el.hidden = false; // an empty label is hidden, and hidden elements can't take focus
+    el.spellcheck = true;
+    const onBlur = () => {
+      if (this.editing?.el === el) this.commitEdit();
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      // Only matters for the contentEditable="true" fallback: keep pasted content as plain text.
+      if (el!.contentEditable !== "true") return;
+      e.preventDefault();
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      document.execCommand("insertText", false, text);
+    };
+    el.addEventListener("blur", onBlur);
+    el.addEventListener("paste", onPaste);
+    const target = el;
+    const detach = () => {
+      target.removeEventListener("blur", onBlur);
+      target.removeEventListener("paste", onPaste);
+    };
+    this.editing = { kind, id, el, isNew, original, detach };
+    el.focus();
+    placeCaretAtEnd(el);
+    this.render();
+  }
+
+  private commitEdit(): void {
+    const ed = this.editing;
+    if (!ed) return;
+    this.editing = null;
+    ed.detach();
+    const text = (ed.el.innerText ?? ed.el.textContent ?? "").replace(/ /g, " ").trim();
+    ed.el.contentEditable = "false";
+    ed.el.classList.remove("editing");
+    ed.el.blur();
+    this.nodeEls.get(ed.id)?.classList.remove("editing");
+
+    if (ed.kind === "node") {
+      const node = findNode(this.content, ed.id);
+      if (node) {
+        if (text === "") {
+          // An empty idea is removed. If it was just created, it's as if it never existed.
+          deleteNode(this.content, ed.id);
+          if (ed.isNew) this.history.dropLast();
+          if (this.selection?.id === ed.id) this.selection = null;
+        } else {
+          node.text = text;
+          if (!ed.isNew && text === ed.original) this.history.dropLast();
+        }
+      }
+    } else {
+      const edge = findEdge(this.content, ed.id);
+      if (edge) {
+        edge.label = text;
+        if (!ed.isNew && text === ed.original) this.history.dropLast();
+      }
+    }
+    // Force the element's text to be re-rendered from the model.
+    ed.el.textContent = "";
+    this.render();
+    this.markDirty(true);
+  }
+
+  // ---------------------------------------------------------------- pointer input
+
+  private localPoint(e: { clientX: number; clientY: number }): Point {
+    const r = this.canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  private onPointerDown(e: PointerEvent): void {
+    const target = e.target as Element;
+    // Let the browser handle clicks inside the text being edited (caret placement, selection).
+    if (this.editing && this.editing.el.contains(target)) return;
+    if (e.pointerType === "mouse" && e.button !== 0 && e.button !== 1) return;
+    e.preventDefault();
+    this.commitEdit();
+    if (!this.help.hidden) this.help.hidden = true;
+    this.exportMenu.hidden = true;
+
+    // A primary pointer means no other pointer is down right now. Any pointers we still track are
+    // stale: their "up" never arrived (iPad Safari can drop it, e.g. when the keyboard appears).
+    // Without this, a stale finger turns a one-finger pan into a lopsided pinch-zoom.
+    if (e.isPrimary && this.pointers.size > 0) {
+      this.abandonGesture();
+    }
+
+    const p = this.localPoint(e);
+    this.pointers.set(e.pointerId, p);
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* pointer already gone */
+    }
+
+    if (this.pointers.size === 2) {
+      this.startPinch();
+      return;
+    }
+    if (this.pointers.size > 2) return;
+
+    const middle = e.pointerType === "mouse" && e.button === 1;
+    const handle = target.closest<HTMLElement>(".handle");
+    const nodeEl = target.closest<HTMLElement>(".node");
+    const edgeEl = target.closest<Element>("[data-edge]");
+
+    if (!middle && handle && nodeEl) {
+      this.gesture = { type: "link", from: nodeEl.dataset.id!, start: p };
+    } else if (!middle && nodeEl) {
+      const node = findNode(this.content, nodeEl.dataset.id!);
+      if (!node) return;
+      const w = screenToWorld(this.map.viewport, p);
+      this.gesture = { type: "node", id: node.id, start: p, offset: { x: w.x - node.x, y: w.y - node.y }, moved: false };
+    } else if (!middle && edgeEl) {
+      this.gesture = { type: "edge", id: edgeEl.getAttribute("data-edge")!, start: p };
+    } else {
+      this.gesture = { type: "pan", start: p, v0: { ...this.map.viewport }, moved: false };
+    }
+  }
+
+  private onPointerMove(e: PointerEvent): void {
+    if (!this.pointers.has(e.pointerId)) return;
+    const p = this.localPoint(e);
+    this.pointers.set(e.pointerId, p);
+    const g = this.gesture;
+
+    switch (g.type) {
+      case "pinch":
+        this.updatePinch();
+        break;
+      case "pan": {
+        if (!g.moved && dist(p, g.start) < DRAG_THRESHOLD) return;
+        g.moved = true;
+        this.map.viewport = { ...g.v0, x: g.v0.x + p.x - g.start.x, y: g.v0.y + p.y - g.start.y };
+        this.applyViewport();
+        break;
+      }
+      case "node": {
+        if (!g.moved) {
+          if (dist(p, g.start) < DRAG_THRESHOLD) return;
+          g.moved = true;
+          this.history.record(this.content);
+          this.selection = { kind: "node", id: g.id };
+          this.nodeEls.get(g.id)?.classList.add("dragging");
+        }
+        const node = findNode(this.content, g.id);
+        if (!node) return;
+        const w = screenToWorld(this.map.viewport, p);
+        node.x = w.x - g.offset.x;
+        node.y = w.y - g.offset.y;
+        this.render();
+        break;
+      }
+      case "link": {
+        const from = findNode(this.content, g.from);
+        if (!from) return;
+        const size = this.sizes.get(g.from) ?? { w: 0, h: 0 };
+        const w = screenToWorld(this.map.viewport, p);
+        const a = boxExitPoint({ x: from.x, y: from.y, ...size }, w);
+        this.tempLine.setAttribute("x1", String(a.x));
+        this.tempLine.setAttribute("y1", String(a.y));
+        this.tempLine.setAttribute("x2", String(w.x));
+        this.tempLine.setAttribute("y2", String(w.y));
+        this.tempLine.setAttribute("visibility", "visible");
+        const over = this.nodeAtClientPoint(e.clientX, e.clientY);
+        const target = over && over.dataset.id !== g.from ? over : null;
+        if (target !== this.linkTarget) {
+          this.linkTarget?.classList.remove("link-target");
+          target?.classList.add("link-target");
+          this.linkTarget = target;
+        }
+        break;
+      }
+      case "edge":
+      case "none":
+        break;
+    }
+  }
+
+  private onPointerUp(e: PointerEvent, cancelled: boolean): void {
+    if (!this.pointers.has(e.pointerId)) return;
+    const p = this.localPoint(e);
+    this.pointers.delete(e.pointerId);
+    const g = this.gesture;
+
+    if (g.type === "pinch") {
+      // Ignore the remaining finger until everything is lifted.
+      if (this.pointers.size < 2) this.gesture = { type: "none" };
+      this.markDirty(false);
+      return;
+    }
+    if (this.pointers.size > 0) return;
+    this.gesture = { type: "none" };
+
+    if (cancelled) {
+      this.endLinkPreview();
+      this.render();
+      return;
+    }
+
+    switch (g.type) {
+      case "pan":
+        if (g.moved) this.markDirty(false);
+        else this.tap("canvas", p, () => (this.selection = null), () => this.createIdeaAt(screenToWorld(this.map.viewport, p)));
+        break;
+      case "node":
+        this.nodeEls.get(g.id)?.classList.remove("dragging");
+        if (g.moved) this.markDirty(true);
+        else
+          this.tap(
+            "node:" + g.id,
+            p,
+            () => (this.selection = { kind: "node", id: g.id }),
+            () => this.startEdit("node", g.id, false),
+          );
+        break;
+      case "edge":
+        this.tap(
+          "edge:" + g.id,
+          p,
+          () => (this.selection = { kind: "edge", id: g.id }),
+          () => this.startEdit("edge", g.id, false),
+        );
+        break;
+      case "link":
+        this.finishLink(g.from, g.start, p, e);
+        break;
+      case "none":
+        break;
+    }
+    this.render();
+  }
+
+  /** Runs `single` on a tap, or `double` if this tap completes a double-tap on the same thing. */
+  private tap(key: string, p: Point, single: () => void, double: () => void): void {
+    const now = performance.now();
+    const last = this.lastTap;
+    if (last && last.key === key && now - last.time < DOUBLE_TAP_MS && dist(last.p, p) < DOUBLE_TAP_DIST) {
+      this.lastTap = null;
+      double();
+    } else {
+      this.lastTap = { time: now, p, key };
+      single();
+    }
+  }
+
+  private finishLink(fromId: string, start: Point, p: Point, e: PointerEvent): void {
+    this.endLinkPreview();
+    const targetEl = this.nodeAtClientPoint(e.clientX, e.clientY);
+    const toId = targetEl?.dataset.id;
+    if (toId && toId !== fromId) {
+      const existing = this.content.edges.find(
+        (x) => (x.from === fromId && x.to === toId) || (x.from === toId && x.to === fromId),
+      );
+      if (existing) {
+        this.selection = { kind: "edge", id: existing.id };
+        return;
+      }
+      this.history.record(this.content);
+      const edge = addEdge(this.content, fromId, toId);
+      if (!edge) {
+        this.history.dropLast();
+        return;
+      }
+      this.render();
+      this.startEdit("edge", edge.id, true);
+    } else if (!targetEl && dist(start, p) > 30) {
+      // Dropped on empty space: create a new idea there, already connected.
+      this.history.record(this.content);
+      const w = screenToWorld(this.map.viewport, p);
+      const node = addNode(this.content, w.x, w.y);
+      addEdge(this.content, fromId, node.id);
+      this.selection = { kind: "node", id: node.id };
+      this.render();
+      this.startEdit("node", node.id, true);
+    }
+  }
+
+  /** Forgets all tracked pointers and ends the current gesture cleanly (keeping any moves made). */
+  private abandonGesture(): void {
+    const g = this.gesture;
+    if (g.type === "node") {
+      this.nodeEls.get(g.id)?.classList.remove("dragging");
+      if (g.moved) this.markDirty(true);
+    } else if (g.type === "pan" || g.type === "pinch") {
+      this.markDirty(false);
+    }
+    this.endLinkPreview();
+    this.pointers.clear();
+    this.gesture = { type: "none" };
+  }
+
+  private endLinkPreview(): void {
+    this.tempLine.setAttribute("visibility", "hidden");
+    this.linkTarget?.classList.remove("link-target");
+    this.linkTarget = null;
+  }
+
+  private nodeAtClientPoint(x: number, y: number): HTMLElement | null {
+    const el = document.elementFromPoint(x, y);
+    return el?.closest<HTMLElement>(".node") ?? null;
+  }
+
+  private startPinch(): void {
+    // A second finger turns whatever was happening into a pinch.
+    const g = this.gesture;
+    if (g.type === "node" && g.moved) {
+      this.nodeEls.get(g.id)?.classList.remove("dragging");
+      this.markDirty(true);
+    }
+    this.endLinkPreview();
+    const [a, b] = [...this.pointers.values()];
+    this.gesture = { type: "pinch", d0: Math.max(1, dist(a, b)), m0: mid(a, b), v0: { ...this.map.viewport } };
+  }
+
+  private updatePinch(): void {
+    const g = this.gesture;
+    if (g.type !== "pinch" || this.pointers.size < 2) return;
+    const [a, b] = [...this.pointers.values()];
+    const m = mid(a, b);
+    const zoom = clampZoom(g.v0.zoom * (dist(a, b) / g.d0));
+    const w = screenToWorld(g.v0, g.m0);
+    this.map.viewport = { zoom, x: m.x - w.x * zoom, y: m.y - w.y * zoom };
+    this.applyViewport();
+  }
+
+  private onWheel(e: WheelEvent): void {
+    e.preventDefault();
+    let dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 16; // lines
+    else if (e.deltaMode === 2) dy *= 400; // pages
+    // Trackpad pinch arrives as ctrl+wheel with small deltas; scale it up a little.
+    const factor = Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0015));
+    this.map.viewport = zoomAt(this.map.viewport, this.localPoint(e), factor);
+    this.applyViewport();
+    this.markDirty(false);
+  }
+
+  // ---------------------------------------------------------------- keyboard
+
+  private onKeyDown(e: KeyboardEvent): void {
+    if (this.editing) {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        this.commitEdit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        this.commitEdit();
+      } else if (e.key === "Tab" && this.editing.kind === "node") {
+        e.preventDefault();
+        const id = this.editing.id;
+        this.commitEdit();
+        if (findNode(this.content, id)) this.addConnectedIdea(id);
+      }
+      return;
+    }
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    if (mod && key === "z") {
+      e.preventDefault();
+      if (e.shiftKey) this.redo();
+      else this.undo();
+    } else if (mod && key === "y") {
+      e.preventDefault();
+      this.redo();
+    } else if (e.key === "Delete" || e.key === "Backspace") {
+      if (this.selection) {
+        e.preventDefault();
+        this.deleteSelection();
+      }
+    } else if ((e.key === "Enter" || e.key === "F2") && this.selection) {
+      e.preventDefault();
+      this.startEdit(this.selection.kind, this.selection.id, false);
+    } else if (e.key === "Tab" && this.selection?.kind === "node") {
+      e.preventDefault();
+      this.addConnectedIdea(this.selection.id);
+    } else if (e.key === "Escape") {
+      this.selection = null;
+      this.help.hidden = true;
+      this.exportMenu.hidden = true;
+      this.render();
+    } else if (mod && key === "0") {
+      e.preventDefault();
+      this.fit();
+    }
+  }
+
+  // ---------------------------------------------------------------- rendering
+
+  private render(): void {
+    const sel = this.selection;
+    const ed = this.editing;
+
+    // Ideas
+    const seenNodes = new Set<string>();
+    for (const node of this.map.nodes) {
+      seenNodes.add(node.id);
+      let el = this.nodeEls.get(node.id);
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "node";
+        el.dataset.id = node.id;
+        el.innerHTML = `<div class="node-text"></div><div class="handle" title="Drag to connect"></div>`;
+        this.nodeLayer.appendChild(el);
+        this.nodeEls.set(node.id, el);
+      }
+      el.style.left = `${node.x}px`;
+      el.style.top = `${node.y}px`;
+      const textEl = el.firstElementChild as HTMLElement;
+      if (!(ed?.kind === "node" && ed.id === node.id) && textEl.textContent !== node.text) {
+        textEl.textContent = node.text;
+      }
+      el.classList.toggle("selected", sel?.kind === "node" && sel.id === node.id);
+    }
+    for (const [id, el] of this.nodeEls) {
+      if (!seenNodes.has(id)) {
+        el.remove();
+        this.nodeEls.delete(id);
+        this.sizes.delete(id);
+      }
+    }
+    for (const [id, el] of this.nodeEls) {
+      this.sizes.set(id, { w: el.offsetWidth, h: el.offsetHeight });
+    }
+
+    // Connections
+    const seenEdges = new Set<string>();
+    for (const edge of this.map.edges) {
+      const a = findNode(this.content, edge.from);
+      const b = findNode(this.content, edge.to);
+      if (!a || !b) continue;
+      seenEdges.add(edge.id);
+      let els = this.edgeEls.get(edge.id);
+      if (!els) {
+        const g = document.createElementNS(SVG_NS, "g");
+        g.setAttribute("class", "edge");
+        g.setAttribute("data-edge", edge.id);
+        const hit = document.createElementNS(SVG_NS, "line");
+        hit.setAttribute("class", "edge-hit");
+        const line = document.createElementNS(SVG_NS, "line");
+        line.setAttribute("class", "edge-line");
+        const arrows = document.createElementNS(SVG_NS, "path");
+        arrows.setAttribute("class", "edge-arrows");
+        g.append(hit, line, arrows);
+        this.edgeLayer.appendChild(g);
+        const label = document.createElement("div");
+        label.className = "edge-label";
+        label.setAttribute("data-edge", edge.id);
+        this.labelLayer.appendChild(label);
+        els = { g, hit, line, arrows, label };
+        this.edgeEls.set(edge.id, els);
+      }
+      const sa = this.sizes.get(a.id) ?? { w: 0, h: 0 };
+      const sb = this.sizes.get(b.id) ?? { w: 0, h: 0 };
+      const geo = edgeGeometry({ x: a.x, y: a.y, ...sa }, { x: b.x, y: b.y, ...sb }, edge.arrow);
+      setLine(els.hit, geo.start, geo.end);
+      setLine(els.line, geo.lineStart, geo.lineEnd);
+      const dash = dashFor(edge.style).join(" ");
+      if (dash) els.line.setAttribute("stroke-dasharray", dash);
+      else els.line.removeAttribute("stroke-dasharray");
+      els.arrows.setAttribute(
+        "d",
+        geo.heads.map((h) => `M${h[0].x},${h[0].y}L${h[1].x},${h[1].y}L${h[2].x},${h[2].y}Z`).join(""),
+      );
+      const color = LINE_COLOR_VALUES[edge.color];
+      els.g.style.setProperty("--edge-color", color);
+      els.label.style.setProperty("--edge-color", edge.color === "gray" ? "" : color);
+      const selected = sel?.kind === "edge" && sel.id === edge.id;
+      const editingThis = ed?.kind === "edge" && ed.id === edge.id;
+      els.g.classList.toggle("selected", selected);
+      els.label.classList.toggle("selected", selected);
+      els.label.style.left = `${geo.mid.x}px`;
+      els.label.style.top = `${geo.mid.y}px`;
+      if (!editingThis && els.label.textContent !== edge.label) els.label.textContent = edge.label;
+      els.label.hidden = edge.label === "" && !selected && !editingThis;
+    }
+    for (const [id, els] of this.edgeEls) {
+      if (!seenEdges.has(id)) {
+        els.g.remove();
+        els.label.remove();
+        this.edgeEls.delete(id);
+      }
+    }
+
+    this.undoBtn.disabled = !this.history.canUndo;
+    this.redoBtn.disabled = !this.history.canRedo;
+    this.deleteBtn.disabled = !sel;
+    const selEdge = sel?.kind === "edge" ? findEdge(this.content, sel.id) : undefined;
+    this.edgeBar.hidden = !selEdge;
+    if (selEdge) {
+      for (const b of this.edgeBar.querySelectorAll<HTMLElement>("[data-edge-arrow]"))
+        b.setAttribute("aria-pressed", String(b.dataset.edgeArrow === selEdge.arrow));
+      for (const b of this.edgeBar.querySelectorAll<HTMLElement>("[data-edge-style]"))
+        b.setAttribute("aria-pressed", String(b.dataset.edgeStyle === selEdge.style));
+      for (const b of this.edgeBar.querySelectorAll<HTMLElement>("[data-edge-color]"))
+        b.setAttribute("aria-pressed", String(b.dataset.edgeColor === selEdge.color));
+      this.edgeBar.querySelector<HTMLButtonElement>('[data-action="reverse"]')!.disabled = selEdge.arrow !== "forward";
+    }
+    this.hint.hidden = this.map.nodes.length > 0;
+    this.applyViewport();
+  }
+
+  private applyViewport(): void {
+    const { x, y, zoom } = this.map.viewport;
+    this.world.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+    let grid = GRID * zoom;
+    while (grid < 12) grid *= 2;
+    this.canvas.style.backgroundSize = `${grid}px ${grid}px`;
+    this.canvas.style.backgroundPosition = `${x}px ${y}px`;
+  }
+
+  // ---------------------------------------------------------------- saving
+
+  private markDirty(contentChanged: boolean): void {
+    if (contentChanged) this.map.updatedAt = Date.now();
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => this.flushSave(), SAVE_DELAY_MS);
+  }
+
+  private flushSave(): void {
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
+    const ok = saveMap(this.map);
+    this.status.textContent = ok ? "Saved" : "Not saved: storage full";
+    this.status.classList.toggle("error", !ok);
+  }
+}
+
+function setLine(l: SVGLineElement, a: Point, b: Point): void {
+  l.setAttribute("x1", String(a.x));
+  l.setAttribute("y1", String(a.y));
+  l.setAttribute("x2", String(b.x));
+  l.setAttribute("y2", String(b.y));
+}
+
+function dist(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function mid(a: Point, b: Point): Point {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function placeCaretAtEnd(el: HTMLElement): void {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const s = window.getSelection();
+  s?.removeAllRanges();
+  s?.addRange(range);
+}
