@@ -674,3 +674,51 @@ html, body { background: var(--paper); color: var(--ink); }
 
 .maplink-list { max-height: 50vh; overflow-y: auto; margin: 6px 0 12px; border: 1px solid var(--border); border-radius: 10px; padding: 4px; }
 .menu-item.current { font-weight: 600; color: var(--accent); }
+
+/* ---------- handwriting ---------- */
+
+:root { --ink-ink: #2b2a27; --ink-blue: #3b5bdb; --ink-red: #e03131; --ink-green: #2f9e44; }
+[data-theme="dark"] { --ink-ink: #e8e6e1; --ink-blue: #8ca2ff; --ink-red: #ff8787; --ink-green: #69db7c; }
+.node-ink path, .live-ink { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.ink-ink { stroke: var(--ink-ink); }
+.ink-blue { stroke: var(--ink-blue); }
+.ink-red { stroke: var(--ink-red); }
+.ink-green { stroke: var(--ink-green); }
+.live-ink { pointer-events: none; }
+/* An idea that is only handwriting looks like ink on paper, not a card. */
+.node.has-ink.no-text:not(.selected):not(.editing):not(.search-hit):not([style*="--node-bg"]) {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.canvas.pen-mode { cursor: crosshair; }
+.canvas.pen-mode .handle { display: none; }
+.canvas.eraser-mode { cursor: cell; }
+
+.pen-bar {
+  position: absolute;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: calc(100% - 24px);
+  padding: 8px 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+  z-index: 15;
+}
+.ink-swatch-ink { background: var(--ink-ink); }
+.ink-swatch-blue { background: var(--ink-blue); }
+.ink-swatch-red { background: var(--ink-red); }
+.ink-swatch-green { background: var(--ink-green); }
+.pen-size .dot { display: block; border-radius: 50%; background: var(--ink); }
+.pen-size .dot[data-size="2"] { width: 4px; height: 4px; }
+.pen-size .dot[data-size="3.5"] { width: 7px; height: 7px; }
+.pen-size .dot[data-size="6"] { width: 11px; height: 11px; }
+.pen-bar .tb-btn[aria-pressed="true"], .toolbar [data-action="pen"][aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }

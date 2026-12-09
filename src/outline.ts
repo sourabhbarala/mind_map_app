@@ -5,6 +5,9 @@
 
 import type { Connection, IdeaNode, MindMap } from "./model.js";
 
+/** Optional: looks up another map's title, for links between maps. */
+export type TitleOf = (mapId: string) => string | undefined;
+
 const ARROW_SYMBOL: Record<Connection["arrow"], string> = { forward: "→", both: "↔", none: "—" };
 
 function escapeMd(s: string): string {
@@ -16,7 +19,14 @@ function readingOrder(a: IdeaNode, b: IdeaNode): number {
   return Math.abs(a.y - b.y) > 20 ? a.y - b.y : a.x - b.x;
 }
 
-export function mapToMarkdown(map: MindMap): string {
+function ideaText(node: IdeaNode): string {
+  if (node.text.trim()) return node.text.trim();
+  if (node.ink?.length) return "(handwritten)";
+  if (node.image) return "(image)";
+  return "(empty)";
+}
+
+export function mapToMarkdown(map: MindMap, titleOf: TitleOf = () => undefined): string {
   const nodes = new Map(map.nodes.map((n) => [n.id, n]));
   const outgoing = new Map<string, Connection[]>();
   const hasIncoming = new Set<string>();
@@ -37,14 +47,21 @@ export function mapToMarkdown(map: MindMap): string {
     const node = nodes.get(id)!;
     const indent = "  ".repeat(depth);
     const rel = via && via.label.trim() ? `*${escapeMd(via.label.trim())}* ${ARROW_SYMBOL[via.arrow]} ` : "";
-    const [first, ...rest] = (node.text.trim() || "(empty)").split("\n").map(escapeMd);
+    const [first, ...rest] = ideaText(node).split("\n").map(escapeMd);
+    const box = node.task === "done" ? "[x] " : node.task === "todo" ? "[ ] " : "";
     if (visited.has(id)) {
-      lines.push(`${indent}- ${rel}${first} *(see above)*`);
+      lines.push(`${indent}- ${box}${rel}${first} *(see above)*`);
       return;
     }
     visited.add(id);
-    lines.push(`${indent}- ${rel}${first}`);
+    let head = `${indent}- ${box}${rel}${first}`;
+    if (node.link) head += ` — <${node.link}>`;
+    if (node.mapLink) head += ` — ↗ *${escapeMd(titleOf(node.mapLink) ?? "another map")}*`;
+    lines.push(head);
     for (const more of rest) lines.push(`${indent}  ${more}`);
+    if (node.note?.trim()) {
+      for (const noteLine of node.note.trim().split("\n")) lines.push(`${indent}  > ${escapeMd(noteLine)}`);
+    }
     for (const e of outgoing.get(id) ?? []) visit(e.to, depth + 1, e);
   };
 

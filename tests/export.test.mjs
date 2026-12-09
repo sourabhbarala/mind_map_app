@@ -102,3 +102,23 @@ test("PDF: valid structure with correct cross-reference offsets", () => {
 
   assert.match(Buffer.from(jpegToPdf(fakeJpeg, 500, 900)).toString("latin1"), /\/MediaBox \[0 0 595\.28 841\.89\]/, "tall image gets a portrait page");
 });
+
+test("markdown outline includes to-dos, links, notes, map links and handwriting", () => {
+  const map = createMap("Rich");
+  const a = addNode(map, 0, 0, "Plan");
+  a.task = "todo";
+  a.link = "https://example.com/";
+  a.note = "first line\nsecond line";
+  const b = addNode(map, 200, 0, "Done thing");
+  b.task = "done";
+  b.mapLink = "other";
+  const c = addNode(map, 400, 0, "");
+  c.ink = [{ c: "ink", w: 3, p: [0, 0, 10, 10] }];
+  addEdge(map, a.id, b.id);
+  const md = mapToMarkdown(map, (id) => (id === "other" ? "Other map" : undefined));
+  assert.match(md, /^- \[ \] Plan — <https:\/\/example\.com\/>$/m);
+  assert.match(md, /^  > first line$/m);
+  assert.match(md, /^  > second line$/m);
+  assert.match(md, /^  - \[x\] Done thing — ↗ \*Other map\*$/m);
+  assert.match(md, /^- \(handwritten\)$/m);
+});

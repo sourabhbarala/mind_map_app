@@ -39,6 +39,13 @@ Windows may ask whether to allow Node.js on private networks: allow it.
 | New connected idea | Drop the blue dot on empty space, or select an idea and press **Tab** (also works while typing, for fast chains) |
 | Label a line | Double-click / double-tap the line (or select it and press **Label**) |
 | Style a line | Tap a line to select it: a bar appears for arrows (none / → / ↔), **⇄** to reverse, solid / dashed / dotted, and colour |
+| Write / draw | Press **✎ Pen** (or **P**). With an Apple Pencil or tablet pen, just write on empty space at any time: fingers keep panning. Strokes written close together become one idea; double-tap it to type text underneath. Eraser: **⌫ Eraser** in the pen bar, or the eraser end of a tablet pen |
+| Connect by drawing | In pen mode, draw a line from one idea to another |
+| Colour, to-do, note, link, image | Select an idea: a bar appears with colours, ☑ checkbox (tap it to tick), 📝 note, 🔗 web link, 🖼 image |
+| Link to another map | Select an idea → **↗**, pick a map (or create one). Tap the ↗ badge to open it |
+| Search | 🔍 or **Ctrl+F** in a map (**Enter** / **Shift+Enter** jump between matches). On the home screen, the search box looks through every map, notes and line labels included |
+| Organise | 🏷 on a map card: put it in a notebook and add tags; filter with the chips on the home screen |
+| Theme | The theme button on the home screen: paper, clean, dark |
 | Share | **Export** → PNG image, PDF (one page), or Markdown outline. On iPad, files go to the Files app (Downloads) |
 | Pan / zoom | Drag empty space; mouse wheel or pinch |
 | Delete | Select, then **Del** or ⌫ (empty ideas disappear on their own) |
@@ -92,7 +99,10 @@ src/model.ts      the data model: ideas, connections, geometry (no browser code)
 src/history.ts    undo / redo
 src/storage.ts    saving maps on the device
 src/editor.ts     the canvas editor: gestures, editing, drawing
-src/home.ts       the list of maps
+src/home.ts       the list of maps: search, notebooks, tags
+src/search.ts     search within a map and across maps (accent/case-insensitive)
+src/theme.ts      paper / clean / dark themes
+src/image.ts      shrinks pictures before they go into a map
 src/export.ts     PNG / PDF / Markdown export (render-image.ts, pdf.ts, outline.ts)
 src/sync.ts       two-way sync logic (conflicts, deletions), independent of GitHub
 src/github.ts     GitHub API client: maps as files in a repository

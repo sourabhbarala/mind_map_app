@@ -5,6 +5,7 @@ import { mapToMarkdown } from "./outline.js";
 import { jpegToPdf } from "./pdf.js";
 import { renderMapToCanvas, type SizeOf } from "./render-image.js";
 import { downloadBlob, safeFileName } from "./download.js";
+import { loadMap } from "./storage.js";
 
 export type ExportFormat = "png" | "pdf" | "md";
 
@@ -17,10 +18,11 @@ function toBlob(canvas: HTMLCanvasElement, type: string, quality?: number): Prom
 export async function exportMap(map: MindMap, format: ExportFormat, sizeOf: SizeOf): Promise<void> {
   const base = safeFileName(map.title);
   if (format === "md") {
-    downloadBlob(new Blob([mapToMarkdown(map)], { type: "text/markdown;charset=utf-8" }), `${base}.md`);
+    const titleOf = (id: string) => loadMap(id)?.title;
+    downloadBlob(new Blob([mapToMarkdown(map, titleOf)], { type: "text/markdown;charset=utf-8" }), `${base}.md`);
     return;
   }
-  const canvas = renderMapToCanvas(map, sizeOf);
+  const canvas = await renderMapToCanvas(map, sizeOf);
   if (format === "png") {
     downloadBlob(await toBlob(canvas, "image/png"), `${base}.png`);
   } else {

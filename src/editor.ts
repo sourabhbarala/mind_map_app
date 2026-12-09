@@ -15,6 +15,10 @@ import {
   LINE_COLOR_VALUES,
   NODE_COLORS,
   cleanLink,
+  INK_COLORS,
+  inkBounds,
+  strokeHit,
+  strokePath,
   createMap,
   nodeHasContent,
   reverseEdge,
@@ -25,6 +29,7 @@ import {
   type Connection,
   type IdeaImage,
   type IdeaNode,
+  type InkColor,
   type InkStroke,
   type NodeColor,
   type LineColor,
@@ -75,7 +80,10 @@ type Gesture =
   | { type: "node"; id: string; start: Point; offset: Point; moved: boolean; ctl?: string }
   | { type: "edge"; id: string; start: Point }
   | { type: "link"; from: string; start: Point }
-  | { type: "pinch"; d0: number; m0: Point; v0: Viewport };
+  | { type: "pinch"; d0: number; m0: Point; v0: Viewport }
+  /** Writing/drawing: points in world coordinates; startNode = idea the stroke began on. */
+  | { type: "ink"; points: number[]; startNode?: string }
+  | { type: "erase"; recorded: boolean };
 
 interface EdgeEls {
   g: SVGGElement;
@@ -117,6 +125,17 @@ export class Editor {
   private cleanups: Array<() => void> = [];
 
   private nodeBar!: HTMLElement;
+  private penBar!: HTMLElement;
+  private penButton!: HTMLElement;
+  private liveInk!: SVGPathElement;
+  private penMode = false;
+  private eraser = false;
+  private inkColor: InkColor = "ink";
+  private inkWidth = 3.5;
+  /** Once a real pen is seen, fingers never draw (palm rejection). */
+  private penSeen = false;
+  /** The idea most recently written into, for grouping strokes into one idea. */
+  private lastInk: { id: string; time: number } | null = null;
   private notePanel!: HTMLElement;
   private noteText!: HTMLTextAreaElement;
   private noteFor: string | null = null;
@@ -170,6 +189,7 @@ export class Editor {
             <button class="tb-btn icon" data-action="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo">↷</button>
             <button class="tb-btn icon" data-action="delete" title="Delete selected (Del)" aria-label="Delete">⌫</button>
             <button class="tb-btn icon" data-action="fit" title="Fit map to screen" aria-label="Fit to screen">⤢</button>
+            <button class="tb-btn" data-action="pen" title="Pen: write and draw (P)" aria-pressed="false">✎ Pen</button>
             <button class="tb-btn icon" data-action="search" title="Search this map (Ctrl+F)" aria-label="Search this map">🔍</button>
             <button class="tb-btn" data-action="export-menu" title="Export as image, PDF or outline" aria-haspopup="menu">Export</button>
             <button class="tb-btn icon" data-action="help" title="How to use" aria-label="Help">?</button>
@@ -189,7 +209,7 @@ export class Editor {
         </div>
         <div class="canvas">
           <div class="world">
-            <svg class="edges" width="1" height="1"><g class="edge-layer"></g><line class="temp-link" visibility="hidden"></line></svg>
+            <svg class="edges" width="1" height="1"><g class="edge-layer"></g><line class="temp-link" visibility="hidden"></line><path class="live-ink"></path></svg>
             <div class="label-layer"></div>
             <div class="node-layer"></div>
           </div>
@@ -213,6 +233,18 @@ export class Editor {
               .join("")}
           </div>
           <button class="tb-btn" data-action="edit-label">Label</button>
+        </div>
+        <div class="pen-bar" role="toolbar" aria-label="Pen" hidden>
+          <div class="bar-group swatches" role="group" aria-label="Ink colour">
+            ${INK_COLORS.map((c) => `<button class="swatch ink-swatch ink-swatch-${c}" data-ink-color="${c}" title="${c === "ink" ? "black" : c}" aria-label="${c === "ink" ? "black" : c} ink"></button>`).join("")}
+          </div>
+          <div class="bar-group" role="group" aria-label="Pen size">
+            ${[2, 3.5, 6].map((w) => `<button class="tb-btn icon pen-size" data-ink-width="${w}" title="${w === 2 ? "Fine" : w === 3.5 ? "Medium" : "Thick"}" aria-label="${w === 2 ? "Fine" : w === 3.5 ? "Medium" : "Thick"} pen"><span class="dot" data-size="${w}"></span></button>`).join("")}
+          </div>
+          <div class="bar-group">
+            <button class="tb-btn" data-action="eraser" aria-pressed="false" title="Eraser (E)">⌫ Eraser</button>
+          </div>
+          <button class="tb-btn primary" data-action="pen">Done</button>
         </div>
         <div class="node-bar" role="toolbar" aria-label="Idea options" hidden>
           <div class="bar-group swatches" role="group" aria-label="Idea colour">
@@ -247,6 +279,7 @@ export class Editor {
             <li><b>Pan:</b> drag empty space. <b>Zoom:</b> mouse wheel or pinch.</li>
             <li><b>Style a line:</b> tap it to select it. A bar appears to set arrows, reverse direction, dashed/dotted, and colour.</li>
             <li><b>Share:</b> Export saves a PNG image, a PDF, or a Markdown outline of the map.</li>
+            <li><b>Write &amp; draw:</b> press ✎ Pen (or <kbd>P</kbd>). With an Apple Pencil or tablet pen you can just write on empty space at any time. Strokes written close together become one idea. In pen mode, draw a line from one idea to another to connect them; outside pen mode the pen moves ideas like a finger. Fingers still pan and zoom.</li>
             <li><b>Idea extras:</b> select an idea for colours, a to-do checkbox, a 📝 note, a 🔗 web link, an 🖼 image, or ↗ a link to another map.</li>
             <li><b>Search:</b> 🔍 or <kbd>Ctrl</kbd>+<kbd>F</kbd>; <kbd>Enter</kbd> jumps to the next match.</li>
             <li><b>Delete:</b> select, then <kbd>Del</kbd> or ⌫. <b>Undo:</b> <kbd>Ctrl</kbd>+<kbd>Z</kbd>.</li>
@@ -269,6 +302,9 @@ export class Editor {
     this.deleteBtn = q('.toolbar [data-action="delete"]');
     this.edgeBar = q(".edge-bar");
     this.nodeBar = q(".node-bar");
+    this.penBar = q(".pen-bar");
+    this.penButton = q('.toolbar [data-action="pen"]');
+    this.liveInk = q(".live-ink");
     this.notePanel = q(".note-panel");
     this.noteText = q(".note-text");
     this.imageInput = q(".image-input");
@@ -317,6 +353,18 @@ export class Editor {
       if (arrowBtn) return this.styleSelectedEdge((edge) => (edge.arrow = arrowBtn.dataset.edgeArrow as ArrowMode));
       const styleBtn = t.closest<HTMLElement>("[data-edge-style]");
       if (styleBtn) return this.styleSelectedEdge((edge) => (edge.style = styleBtn.dataset.edgeStyle as LineStyle));
+      const inkColorBtn = t.closest<HTMLElement>("[data-ink-color]");
+      if (inkColorBtn) {
+        this.inkColor = inkColorBtn.dataset.inkColor as InkColor;
+        this.eraser = false;
+        return this.render();
+      }
+      const inkWidthBtn = t.closest<HTMLElement>("[data-ink-width]");
+      if (inkWidthBtn) {
+        this.inkWidth = Number(inkWidthBtn.dataset.inkWidth);
+        this.eraser = false;
+        return this.render();
+      }
       const nodeColorBtn = t.closest<HTMLElement>("[data-node-color]");
       if (nodeColorBtn) {
         const c = nodeColorBtn.dataset.nodeColor as NodeColor;
@@ -401,6 +449,13 @@ export class Editor {
         break;
       case "fit":
         this.fit();
+        break;
+      case "pen":
+        this.setPenMode(!this.penMode);
+        break;
+      case "eraser":
+        this.eraser = !this.eraser;
+        this.render();
         break;
       case "node-task":
         this.changeSelectedNode((n) => {
@@ -578,10 +633,32 @@ export class Editor {
     badges.hidden = !badges.childElementCount;
   }
 
-  /** Ink is drawn in batch B; until then nothing is shown. */
+  /** Draws an idea's handwriting. The SVG is drawn 1:1 in world units, positioned by its viewBox. */
   private renderInk(el: HTMLDivElement, node: IdeaNode): void {
     const svg = el.querySelector<SVGSVGElement>(".node-ink")!;
-    svg.toggleAttribute("hidden", !node.ink?.length);
+    const b = node.ink?.length ? inkBounds(node.ink) : null;
+    el.classList.toggle("has-ink", !!b);
+    if (!b || !node.ink) {
+      svg.setAttribute("hidden", "");
+      svg.replaceChildren();
+      return;
+    }
+    const pad = 2;
+    const vb = [b.minX - pad, b.minY - pad, b.maxX - b.minX + pad * 2, b.maxY - b.minY + pad * 2];
+    svg.removeAttribute("hidden");
+    svg.setAttribute("viewBox", vb.join(" "));
+    svg.setAttribute("width", String(vb[2]));
+    svg.setAttribute("height", String(vb[3]));
+    svg.dataset.vb = vb.join(",");
+    svg.replaceChildren(
+      ...node.ink.map((s) => {
+        const path = document.createElementNS(SVG_NS, "path");
+        path.setAttribute("d", strokePath(s.p));
+        path.setAttribute("class", `ink-${s.c}`);
+        path.setAttribute("stroke-width", String(s.w));
+        return path;
+      }),
+    );
   }
 
   private openNote(id: string): void {
@@ -711,6 +788,125 @@ export class Editor {
       }
     });
     dialog.showModal();
+  }
+
+  // ---------------------------------------------------------------- pen
+
+  private setPenMode(on: boolean): void {
+    this.commitEdit();
+    this.penMode = on;
+    this.eraser = false;
+    this.lastInk = null;
+    if (on) this.selection = null;
+    this.render();
+  }
+
+  /** World position of an idea's ink coordinate origin (where local 0,0 is drawn). */
+  private inkOrigin(node: IdeaNode): Point {
+    const svg = this.nodeEls.get(node.id)?.querySelector<SVGSVGElement>(".node-ink");
+    if (!svg || svg.hasAttribute("hidden") || !svg.dataset.vb) return { x: node.x, y: node.y };
+    const [vx, vy] = svg.dataset.vb.split(",").map(Number);
+    const r = svg.getBoundingClientRect();
+    const c = this.canvas.getBoundingClientRect();
+    const topLeft = screenToWorld(this.map.viewport, { x: r.left - c.left, y: r.top - c.top });
+    return { x: topLeft.x - vx, y: topLeft.y - vy };
+  }
+
+  /**
+   * Changes an idea's ink while keeping existing strokes exactly where they are on screen.
+   * (Adding or removing strokes changes the idea's size, which would otherwise shift them.)
+   */
+  private changeInk(node: IdeaNode, change: (origin: Point) => void): void {
+    const before = this.inkOrigin(node);
+    change(before);
+    this.render();
+    if (!findNode(this.content, node.id) || !node.ink?.length) return;
+    const after = this.inkOrigin(node);
+    node.x += before.x - after.x;
+    node.y += before.y - after.y;
+    this.render();
+  }
+
+  private finishInk(points: number[], startNode: string | undefined, e: PointerEvent): void {
+    const now = performance.now();
+    // 1. A line drawn from one idea to another connects them.
+    const endEl = this.nodeAtClientPoint(e.clientX, e.clientY);
+    const endNode = endEl?.dataset.id;
+    let length = 0;
+    for (let i = 2; i < points.length; i += 2) length += Math.hypot(points[i] - points[i - 2], points[i + 1] - points[i - 1]);
+    if (startNode && endNode && startNode !== endNode && length * this.map.viewport.zoom > 40) {
+      const existing = this.content.edges.find(
+        (x) => (x.from === startNode && x.to === endNode) || (x.from === endNode && x.to === startNode),
+      );
+      if (existing) this.selection = { kind: "edge", id: existing.id };
+      else {
+        this.history.record(this.content);
+        const edge = addEdge(this.content, startNode, endNode);
+        if (edge) this.selection = { kind: "edge", id: edge.id };
+        this.markDirty(true);
+      }
+      this.lastInk = null;
+      this.render();
+      return;
+    }
+
+    // 2. Otherwise it's writing/drawing: add to the idea it started on, or to the idea just
+    //    written (if close by and recent), or start a new idea.
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < points.length; i += 2) {
+      minX = Math.min(minX, points[i]);
+      maxX = Math.max(maxX, points[i]);
+      minY = Math.min(minY, points[i + 1]);
+      maxY = Math.max(maxY, points[i + 1]);
+    }
+    let target = startNode ? findNode(this.content, startNode) : undefined;
+    if (!target && this.lastInk && now - this.lastInk.time < 4000) {
+      const last = findNode(this.content, this.lastInk.id);
+      const s = last && this.sizes.get(last.id);
+      if (last && s) {
+        const gapX = Math.max(0, last.x - s.w / 2 - maxX, minX - (last.x + s.w / 2));
+        const gapY = Math.max(0, last.y - s.h / 2 - maxY, minY - (last.y + s.h / 2));
+        if (gapX < 70 && gapY < 50) target = last;
+      }
+    }
+    this.history.record(this.content);
+    if (!target) {
+      target = addNode(this.content, (minX + maxX) / 2, (minY + maxY) / 2);
+      this.render();
+    }
+    const node = target;
+    const width = this.inkWidth; // world units, so ink scales with zoom like everything else
+    this.changeInk(node, (origin) => {
+      const local = points.map((v, i) => Math.round((v - (i % 2 === 0 ? origin.x : origin.y)) * 10) / 10);
+      node.ink = [...(node.ink ?? []), { c: this.inkColor, w: width, p: local }];
+    });
+    this.lastInk = { id: node.id, time: now };
+    this.markDirty(true);
+  }
+
+  private eraseAt(p: Point): void {
+    const g = this.gesture;
+    if (g.type !== "erase") return;
+    const w = screenToWorld(this.map.viewport, p);
+    const r = 10 / this.map.viewport.zoom;
+    for (const node of [...this.map.nodes]) {
+      if (!node.ink?.length) continue;
+      const s = this.sizes.get(node.id);
+      if (s && (Math.abs(w.x - node.x) > s.w / 2 + r || Math.abs(w.y - node.y) > s.h / 2 + r)) continue;
+      const origin = this.inkOrigin(node);
+      const lx = w.x - origin.x, ly = w.y - origin.y;
+      const keep = node.ink.filter((st) => !strokeHit(st, lx, ly, r));
+      if (keep.length === node.ink.length) continue;
+      if (!g.recorded) {
+        this.history.record(this.content);
+        g.recorded = true;
+      }
+      this.changeInk(node, () => {
+        if (keep.length) node.ink = keep;
+        else delete node.ink;
+        if (!nodeHasContent(node)) deleteNode(this.content, node.id);
+      });
+    }
   }
 
   // ---------------------------------------------------------------- search
@@ -993,6 +1189,8 @@ export class Editor {
   }
 
   private onPointerDown(e: PointerEvent): void {
+    // While the pen is writing, ignore every touch: it's the palm resting on the screen.
+    if ((this.gesture.type === "ink" || this.gesture.type === "erase") && e.pointerType === "touch") return;
     const target = e.target as Element;
     // Let the browser handle clicks inside the text being edited (caret placement, selection).
     if (this.editing && this.editing.el.contains(target)) return;
@@ -1027,6 +1225,30 @@ export class Editor {
     const handle = target.closest<HTMLElement>(".handle");
     const nodeEl = target.closest<HTMLElement>(".node");
     const edgeEl = target.closest<Element>("[data-edge]");
+
+    // Pen input: in pen mode everything draws (except fingers once a real pen has been used);
+    // a real pen draws on empty space even outside pen mode.
+    const isPen = e.pointerType === "pen";
+    if (isPen) this.penSeen = true;
+    const onEmpty = !nodeEl && !edgeEl;
+    // Writing straight on over the idea just written keeps writing (instead of moving it).
+    const continuing =
+      isPen && !handle && !!nodeEl && !!this.lastInk && this.lastInk.id === nodeEl.dataset.id && performance.now() - this.lastInk.time < 4000;
+    const drawing = !middle && ((this.penMode && !(e.pointerType === "touch" && this.penSeen)) || (isPen && (onEmpty || continuing)));
+    if (drawing) {
+      const eraserTip = isPen && (e.buttons & 32) !== 0; // tablet pens: the eraser end
+      if (eraserTip || (this.penMode && this.eraser)) {
+        this.gesture = { type: "erase", recorded: false };
+        this.eraseAt(p);
+      } else {
+        const w = screenToWorld(this.map.viewport, p);
+        this.gesture = { type: "ink", points: [w.x, w.y], startNode: nodeEl?.dataset.id };
+        this.liveInk.setAttribute("stroke-width", String(this.inkWidth));
+        this.liveInk.setAttribute("class", `live-ink ink-${this.inkColor}`);
+        this.liveInk.setAttribute("d", strokePath([w.x, w.y]));
+      }
+      return;
+    }
 
     if (!middle && handle && nodeEl) {
       this.gesture = { type: "link", from: nodeEl.dataset.id!, start: p };
@@ -1096,6 +1318,21 @@ export class Editor {
         }
         break;
       }
+      case "ink": {
+        // Coalesced events give every sample the pen produced, for smooth fast strokes.
+        const samples = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
+        const minStep = 0.6 / this.map.viewport.zoom;
+        for (const ev of samples.length ? samples : [e]) {
+          const w = screenToWorld(this.map.viewport, this.localPoint(ev));
+          const n = g.points.length;
+          if (Math.hypot(w.x - g.points[n - 2], w.y - g.points[n - 1]) >= minStep) g.points.push(w.x, w.y);
+        }
+        this.liveInk.setAttribute("d", strokePath(g.points));
+        break;
+      }
+      case "erase":
+        this.eraseAt(p);
+        break;
       case "edge":
       case "none":
         break;
@@ -1116,6 +1353,16 @@ export class Editor {
     }
     if (this.pointers.size > 0) return;
     this.gesture = { type: "none" };
+
+    if (g.type === "ink") {
+      this.liveInk.setAttribute("d", "");
+      if (!cancelled) this.finishInk(g.points, g.startNode, e);
+      return;
+    }
+    if (g.type === "erase") {
+      if (g.recorded) this.markDirty(true);
+      return;
+    }
 
     if (cancelled) {
       this.endLinkPreview();
@@ -1212,6 +1459,7 @@ export class Editor {
       this.markDirty(false);
     }
     this.endLinkPreview();
+    this.liveInk.setAttribute("d", "");
     this.pointers.clear();
     this.gesture = { type: "none" };
   }
@@ -1312,6 +1560,11 @@ export class Editor {
       this.selection = null;
       this.help.hidden = true;
       this.exportMenu.hidden = true;
+      this.render();
+    } else if (!mod && key === "p") {
+      this.setPenMode(!this.penMode);
+    } else if (!mod && key === "e" && this.penMode) {
+      this.eraser = !this.eraser;
       this.render();
     } else if (mod && key === "0") {
       e.preventDefault();
@@ -1442,9 +1695,20 @@ export class Editor {
     this.redoBtn.disabled = !this.history.canRedo;
     this.deleteBtn.disabled = !sel;
     const selEdge = sel?.kind === "edge" ? findEdge(this.content, sel.id) : undefined;
-    this.edgeBar.hidden = !selEdge;
+    this.edgeBar.hidden = !selEdge || this.penMode;
     const selNode = sel?.kind === "node" && !ed ? findNode(this.content, sel.id) : undefined;
-    this.nodeBar.hidden = !selNode;
+    this.nodeBar.hidden = !selNode || this.penMode;
+    this.penBar.hidden = !this.penMode;
+    this.penButton.setAttribute("aria-pressed", String(this.penMode));
+    this.canvas.classList.toggle("pen-mode", this.penMode);
+    this.canvas.classList.toggle("eraser-mode", this.penMode && this.eraser);
+    if (this.penMode) {
+      for (const b of this.penBar.querySelectorAll<HTMLElement>("[data-ink-color]"))
+        b.setAttribute("aria-pressed", String(!this.eraser && b.dataset.inkColor === this.inkColor));
+      for (const b of this.penBar.querySelectorAll<HTMLElement>("[data-ink-width]"))
+        b.setAttribute("aria-pressed", String(!this.eraser && Number(b.dataset.inkWidth) === this.inkWidth));
+      this.penBar.querySelector('[data-action="eraser"]')!.setAttribute("aria-pressed", String(this.eraser));
+    }
     if (selNode) {
       for (const b of this.nodeBar.querySelectorAll<HTMLElement>("[data-node-color]"))
         b.setAttribute("aria-pressed", String(b.dataset.nodeColor === (selNode.color ?? "white")));
